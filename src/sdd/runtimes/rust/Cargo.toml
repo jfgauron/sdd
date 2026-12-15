@@ -2,6 +2,7 @@
 name = "sdd"
 version = "0.1.0"
 edition = "2021"
+license = "MIT-0"
 description = "Rust runtime for sdd specs: generated tests, effects recorder, contract guard, coverage."
 publish = false
 

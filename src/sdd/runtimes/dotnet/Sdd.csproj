@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
+    <PackageLicenseExpression>MIT-0</PackageLicenseExpression>
     <RootNamespace>Sdd</RootNamespace>
     <AssemblyName>Sdd</AssemblyName>
     <IsPackable>false</IsPackable>

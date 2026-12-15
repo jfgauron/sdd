@@ -50,20 +50,38 @@ pytest
 
 Inside the container, files named `*.spec.yaml` get autocomplete and inline validation from `schema/spec.schema.json`.
 
-## The `sdd` command through Docker
+## Install the `sdd` command
 
-Every `sdd` command also runs from a shell with only Docker installed, without opening the devcontainer. `scripts/sdd` runs the command-line image (`Dockerfile`: Python and sdd, no language toolchains) on the current directory, as you, so the files it writes are yours:
+With only Docker installed, on any machine:
 
 ```bash
-alias sdd="$PWD/scripts/sdd"                  # from this repo; put it in your shell profile
+curl -fsSL https://raw.githubusercontent.com/OWNER/sdd/main/install.sh | bash
+```
 
+This pulls the published image (Python and sdd, no language toolchains) and writes a small `sdd` wrapper to `~/.local/bin` (`SDD_INSTALL_DIR` to change it; `SDD_VERSION` or `SDD_IMAGE` to pick the image). Then, from any folder:
+
+```bash
 sdd init billing-service --language go       # new project in ./billing-service
 cd billing-service
 sdd new order-placement                      # then validate, render, context, export, guide, vendor, schema
 sdd validate spec
 ```
 
-The image is built on first use and rebuilt automatically whenever sdd's sources change (it carries a hash of them); a run with an up-to-date image takes well under a second. Only the current directory is mounted, at the same path, so paths given to `sdd` must be inside it. Running a project's tests needs its language toolchain: use the project's own devcontainer for that.
+The wrapper runs the image on the current directory, as you, so the files it writes are yours. Only the current directory is mounted, at the same path, so paths given to `sdd` must be inside it. Running a project's tests needs its language toolchain: use the project's own devcontainer, which has it, and sdd too.
+
+### Publishing the image
+
+```bash
+docker login ghcr.io
+docker buildx build --platform linux/amd64,linux/arm64 \
+  -t ghcr.io/OWNER/sdd:0.1.0 -t ghcr.io/OWNER/sdd:latest --push .
+```
+
+Tag with the version in `pyproject.toml`, and set the same version as `SDD_VERSION`'s default in `install.sh`.
+
+### Working on sdd itself
+
+`scripts/sdd` is the same wrapper, but it builds the image from this repository's sources, and rebuilds it whenever they change (it carries a hash of them): `alias sdd="$PWD/scripts/sdd"`.
 
 ## Start a new project
 
@@ -241,7 +259,13 @@ src/sdd/
 examples/orders/ a working project: spec, implementation, bindings and tests
 schema/          generated JSON Schema for editors
 Dockerfile       the `sdd` command-line image (scripts/sdd builds and runs it)
-scripts/         sdd: any sdd command through Docker; new-project.sh: `sdd init` anywhere;
+LICENSE          MIT-0
+install.sh       installs the `sdd` command (Docker wrapper) on any machine
+scripts/         sdd: any sdd command through Docker, built from this repo; new-project.sh: `sdd init` anywhere;
                  check-language.sh: one language end to end
 tests/           tests for the framework itself
 ```
+
+## License
+
+[MIT No Attribution](LICENSE) (MIT-0): use, copy, modify and ship sdd however you like, with no notice to keep. Projects created by `sdd init`, including their vendored copy of sdd, carry no license requirement.

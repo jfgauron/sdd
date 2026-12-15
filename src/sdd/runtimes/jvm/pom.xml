@@ -15,6 +15,13 @@
   <version>0.1.0</version>
   <packaging>jar</packaging>
 
+  <licenses>
+    <license>
+      <name>MIT-0</name>
+      <url>https://opensource.org/license/mit-0</url>
+    </license>
+  </licenses>
+
   <properties>
     <maven.compiler.release>21</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>

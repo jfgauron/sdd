@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -7,6 +7,9 @@ name = "sdd"
 version = "0.1.0"
 description = "Spec-driven development for 12 languages: YAML specs are the source of truth for docs and tests."
 readme = "README.md"
+license = "MIT-0"
+license-files = ["LICENSE"]
+authors = [{ name = "Jean-Frederic Gauron" }]
 requires-python = ">=3.11"
 dependencies = [
   "pydantic>=2.7",

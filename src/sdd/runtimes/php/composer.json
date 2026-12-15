@@ -2,7 +2,7 @@
     "name": "sdd/sdd",
     "description": "PHP runtime for sdd specs: generated PHPUnit tests, effects recorder, contract guard, coverage.",
     "type": "library",
-    "license": "MIT",
+    "license": "MIT-0",
     "require": {
         "php": ">=8.2",
         "opis/json-schema": "^2.3",

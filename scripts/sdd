@@ -14,7 +14,7 @@ tty=()
 if [[ -t 0 && -t 1 ]]; then
   tty=(-it)
 fi
-exec docker run --rm "${tty[@]}" \
+exec docker run --rm ${tty[@]+"${tty[@]}"} \
   -u "$(id -u):$(id -g)" \
   -v "$PWD":"$PWD" -w "$PWD" \
   -e SDD_BIN -e NO_COLOR \

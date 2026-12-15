@@ -2,6 +2,7 @@
   "name": "sdd",
   "version": "0.1.0",
   "description": "JavaScript/TypeScript runtime for sdd specs: generated tests, effects recorder, contract guard, coverage (node:test).",
+  "license": "MIT-0",
   "private": true,
   "type": "module",
   "exports": {

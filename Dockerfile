@@ -7,7 +7,7 @@
 # toolchain: .devcontainer/Dockerfile.
 FROM python:3.12-slim
 
-COPY pyproject.toml README.md /tmp/sdd/
+COPY pyproject.toml README.md LICENSE /tmp/sdd/
 COPY src /tmp/sdd/src
 RUN pip install --no-cache-dir --disable-pip-version-check --root-user-action=ignore /tmp/sdd \
     && rm -rf /tmp/sdd

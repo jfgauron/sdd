@@ -3,6 +3,7 @@
 *
 !pyproject.toml
 !README.md
+!LICENSE
 !src
 **/__pycache__
 src/sdd/runtimes/*/target

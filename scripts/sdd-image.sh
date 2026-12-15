@@ -12,7 +12,7 @@ IMAGE="${SDD_IMAGE:-sdd}"
 # The build inputs: what .dockerignore lets through, minus build output.
 hash="$(
   cd "$SDD_DIR"
-  find Dockerfile pyproject.toml README.md src -type f \
+  find Dockerfile pyproject.toml README.md LICENSE src -type f \
     -not -path '*/__pycache__/*' \
     -not -regex '\./\?src/sdd/runtimes/[^/]*/\(tests/\)\?\(target\|node_modules\|bin\|obj\|build\|vendor\)/.*' \
     -not -name Cargo.lock -not -name package-lock.json -not -name composer.lock \
