@@ -1,0 +1,48 @@
+# Publish the sdd image to ghcr.io/jfgauron/sdd when a version tag (v1.2.3) is pushed.
+# The tag must match the version in pyproject.toml and the SDD_VERSION default in install.sh.
+name: publish
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check versions
+        id: version
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          project="$(sed -n 's/^version = "\(.*\)"/\1/p' pyproject.toml)"
+          installer="$(sed -n 's/^SDD_VERSION="${SDD_VERSION:-\(.*\)}"/\1/p' install.sh)"
+          echo "tag=$tag pyproject.toml=$project install.sh=$installer"
+          if [ "$tag" != "$project" ] || [ "$tag" != "$installer" ]; then
+            echo "::error::the tag must match both versions"
+            exit 1
+          fi
+          echo "version=$tag" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ghcr.io/${{ github.repository }}:${{ steps.version.outputs.version }}
+            ghcr.io/${{ github.repository }}:latest

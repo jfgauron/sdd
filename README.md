@@ -13,7 +13,7 @@ sdd supports 12 languages: JavaScript, Python, TypeScript, Java, C#, C++, C, PHP
 You need only Docker.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/OWNER/sdd/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/jfgauron/sdd/main/install.sh | bash
 ```
 
 ## Use

@@ -6,6 +6,9 @@
 # Projects run their tests in their own .devcontainer image; sdd's own tests need every
 # toolchain: .devcontainer/Dockerfile.
 FROM python:3.12-slim
+LABEL org.opencontainers.image.source=https://github.com/jfgauron/sdd \
+      org.opencontainers.image.description="sdd: spec-driven development" \
+      org.opencontainers.image.licenses=MIT-0
 
 COPY pyproject.toml README.md LICENSE /tmp/sdd/
 COPY src /tmp/sdd/src

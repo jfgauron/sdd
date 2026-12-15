@@ -2,7 +2,7 @@
 # Install the `sdd` command: a small wrapper that runs sdd's Docker image on the current
 # directory, as you. Docker is the only requirement; nothing else is installed.
 #
-#   curl -fsSL https://raw.githubusercontent.com/OWNER/sdd/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/jfgauron/sdd/main/install.sh | bash
 #
 # Settings (environment variables):
 #   SDD_VERSION      image version to pin (default below)
@@ -11,7 +11,7 @@
 set -euo pipefail
 
 SDD_VERSION="${SDD_VERSION:-0.1.0}"
-SDD_IMAGE="${SDD_IMAGE:-ghcr.io/OWNER/sdd:$SDD_VERSION}"
+SDD_IMAGE="${SDD_IMAGE:-ghcr.io/jfgauron/sdd:$SDD_VERSION}"
 SDD_INSTALL_DIR="${SDD_INSTALL_DIR:-$HOME/.local/bin}"
 
 fail() { echo "sdd install: $*" >&2; exit 1; }

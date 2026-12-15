@@ -31,13 +31,9 @@ scripts/new-project.sh ~/dev/my-service --language rust   # make a project in a 
 ## Publish the image
 
 1. Set the version in `pyproject.toml` and in `install.sh` (`SDD_VERSION`).
-2. Run:
+2. Push a tag with the same version, for example `v0.2.0`.
 
-   ```bash
-   docker login ghcr.io
-   docker buildx build --platform linux/amd64,linux/arm64 \
-     -t ghcr.io/OWNER/sdd:0.1.0 -t ghcr.io/OWNER/sdd:latest --push .
-   ```
+The `publish` workflow builds the image and pushes it to `ghcr.io/jfgauron/sdd`. It stops if the versions are not the same.
 
 ## Layout
 
