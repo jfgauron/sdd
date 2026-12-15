@@ -1,0 +1,27 @@
+/* Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it. */
+#include "greeting.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <string.h>
+
+greeting_error greet(const char *name, const greeting_events *events, greeting *out) {
+  const char *start = name;
+  const char *end = name + strlen(name);
+  while (start < end && isspace((unsigned char)*start)) start++;
+  while (end > start && isspace((unsigned char)end[-1])) end--;
+  if (start == end) return GREETING_EMPTY_NAME;
+  if (events && events->publish) events->publish(events->context, "Greeted");
+  snprintf(out->message, sizeof out->message, "Hello, %.*s!", (int)(end - start), start);
+  return GREETING_OK;
+}
+
+const char *greeting_error_code(greeting_error error) {
+  switch (error) {
+    case GREETING_OK:
+      return "OK";
+    case GREETING_EMPTY_NAME:
+      return "EMPTY_NAME";
+  }
+  return "UNKNOWN";
+}

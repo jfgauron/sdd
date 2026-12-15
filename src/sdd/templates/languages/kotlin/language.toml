@@ -1,0 +1,34 @@
+# How `sdd init --language kotlin` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py. Kotlin uses the JVM runtime (written
+# in Java) and the same toolchain as Java; the Kotlin compiler comes from Maven.
+title = "Kotlin"
+rank = 11
+detect = ["pom.xml", "src/main/kotlin"]
+runtime = "jvm"
+
+[toolchain]
+command = "mvn"
+env = { JAVA_HOME = "/opt/java" }
+path = ["/opt/java/bin", "/opt/maven/bin"]
+
+[devcontainer]
+post_create = "mvn -B -ntp -q test-compile"
+extensions = ["fwcd.kotlin", "vscjava.vscode-java-pack"]
+
+[commands]
+test = "mvn -B -ntp test"
+check = []
+runtime_test = "mvn -B -ntp test"
+
+[example]
+source = "src/main/kotlin/{package}/greeting/Greeting.kt"
+target = "{package}.greeting.greet"
+
+[files]
+"pom.xml" = "pom.xml.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/main/kotlin/{package}/greeting/Greeting.kt" = "Greeting.kt.j2"
+"src/test/kotlin/{package}/SpecTest.kt" = "SpecTest.kt.j2"

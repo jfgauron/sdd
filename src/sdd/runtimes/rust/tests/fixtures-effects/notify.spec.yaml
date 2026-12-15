@@ -1,0 +1,20 @@
+feature: notify
+title: Notify
+summary: Side-effect counts and the automatic check, for the runtime's own tests.
+requirements:
+  FR-001:
+    title: Send once
+    description: Sends one message.
+    scenarios: [{given: a message, when: it is sent, then: Sent is emitted once}]
+    side_effects: {events: [Sent]}
+  FR-002:
+    title: Send twice
+    description: Sends two messages through the mailer.
+    scenarios: [{given: two messages, when: they are sent, then: Sent is emitted twice}]
+    side_effects:
+      events: [{name: Sent, count: 2}]
+      external_calls: [{service: mailer, operation: send, count: any}]
+  FR-003:
+    title: Unchecked
+    description: Declares no side effects.
+    scenarios: [{given: anything, when: it runs, then: nothing is checked}]

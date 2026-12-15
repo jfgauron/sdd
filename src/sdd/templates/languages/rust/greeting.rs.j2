@@ -1,0 +1,47 @@
+//! Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+
+use serde::{Deserialize, Serialize};
+
+pub trait Events {
+    fn publish(&self, name: &str);
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct GreetRequest {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Greeting {
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum GreetingError {
+    EmptyName,
+}
+
+impl GreetingError {
+    /// The spec's error code for this error.
+    pub fn code(&self) -> &'static str {
+        match self {
+            GreetingError::EmptyName => "EMPTY_NAME",
+        }
+    }
+}
+
+pub fn greet(
+    request: &GreetRequest,
+    events: Option<&dyn Events>,
+) -> Result<Greeting, GreetingError> {
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err(GreetingError::EmptyName);
+    }
+    if let Some(events) = events {
+        events.publish("Greeted");
+    }
+    Ok(Greeting {
+        message: format!("Hello, {name}!"),
+    })
+}

@@ -1,0 +1,31 @@
+title = "TypeScript"
+rank = 3
+detect = ["package.json", "tsconfig.json"]
+runtime = "javascript"
+
+[toolchain]
+command = "node"
+path = ["/usr/local/node/bin"]
+
+[devcontainer]
+post_create = "npm install"
+extensions = ["dbaeumer.vscode-eslint"]
+
+[commands]
+test = "npm test"
+check = ["npx tsc --noEmit"]
+runtime_test = "npm install --no-audit --no-fund && npm test"
+
+[example]
+source = "src/greeting.ts"
+target = "src/greeting.ts:greet"
+
+[files]
+"package.json" = "package.json.j2"
+"tsconfig.json" = "tsconfig.json.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "../javascript/gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/greeting.ts" = "greeting.ts.j2"
+"tests/spec.test.ts" = "spec.test.ts.j2"

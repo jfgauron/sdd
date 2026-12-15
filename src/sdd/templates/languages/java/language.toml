@@ -1,0 +1,33 @@
+# How `sdd init --language java` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "Java"
+rank = 4
+detect = ["pom.xml"]
+runtime = "jvm"
+
+[toolchain]
+command = "mvn"
+env = { JAVA_HOME = "/opt/java" }
+path = ["/opt/java/bin", "/opt/maven/bin"]
+
+[devcontainer]
+post_create = "mvn -B -ntp -q test-compile"
+extensions = ["vscjava.vscode-java-pack"]
+
+[commands]
+test = "mvn -B -ntp test"
+check = []
+runtime_test = "mvn -B -ntp test"
+
+[example]
+source = "src/main/java/{package}/greeting/Greeter.java"
+target = "{package}.greeting.Greeter.greet"
+
+[files]
+"pom.xml" = "pom.xml.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/main/java/{package}/greeting/Greeter.java" = "Greeter.java.j2"
+"src/test/java/{package}/SpecTest.java" = "SpecTest.java.j2"

@@ -1,0 +1,66 @@
+package {{ package }};
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import java.util.Map;
+import java.util.stream.Stream;
+
+import org.junit.jupiter.api.DynamicNode;
+import org.junit.jupiter.api.TestFactory;
+
+import sdd.Effects;
+import sdd.Runner;
+import sdd.TestContext;
+
+import {{ package }}.greeting.Greeter;
+import {{ package }}.greeting.Greeter.GreetRequest;
+import {{ package }}.greeting.Greeter.Greeting;
+
+/**
+ * Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+ * {@code mvn test} runs them. Rules for writing them: {@code sdd guide}.
+ */
+class SpecTest {
+    /** Test double that reports to the sdd effects recorder. */
+    record FakeEvents(Effects effects) implements Greeter.Events {
+        @Override
+        public void publish(String name) {
+            effects.event(name);
+        }
+    }
+
+    static void greetAPersonByName(TestContext ctx) {
+        var events = new FakeEvents(ctx.effects());
+        var request = new GreetRequest("Ada");
+
+        Greeting greeting = ctx.contract("greet").call(request, r -> Greeter.greet(r, events));
+
+        assertEquals("Hello, Ada!", greeting.message());
+        ctx.effects().verify();
+    }
+
+    static void aBlankNameIsRejected(TestContext ctx) {
+        var events = new FakeEvents(ctx.effects());
+        var request = new GreetRequest("   ");
+
+        ctx.contract("greet").expectError("ERR-001", request, r -> Greeter.greet(r, events));
+
+        ctx.effects().verify();
+    }
+
+    @TestFactory
+    Stream<DynamicNode> spec() {
+        return new Runner()
+                .specs("spec")
+                .strict(true)
+                // Bindings: how the tests generated from the spec call the code.
+                .rule("BR-001", row -> {
+                    var request = new GreetRequest(row.getString("name"));
+                    return Map.of("message", Greeter.greet(request, null).message());
+                })
+                // Requirement tests.
+                .test("FR-001", "greetAPersonByName", SpecTest::greetAPersonByName)
+                .test("FR-002", "aBlankNameIsRejected", SpecTest::aBlankNameIsRejected)
+                .tests();
+    }
+}

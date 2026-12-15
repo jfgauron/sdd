@@ -1,0 +1,37 @@
+# How `sdd init --language go` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "Go"
+rank = 9
+detect = ["go.mod"]
+runtime = "go"
+# Go gives vendor/ its own meaning.
+vendor_dir = "third_party/sdd"
+
+[toolchain]
+command = "go"
+path = ["/usr/local/go/bin"]
+
+[devcontainer]
+post_create = "go mod tidy"
+extensions = ["golang.go"]
+
+[commands]
+# -v: `go test` hides the output of passing packages otherwise (the coverage report).
+test = "go test -v ./..."
+check = ['test -z "$(gofmt -l .)"', "go vet ./..."]
+runtime_test = 'go mod tidy && test -z "$(gofmt -l .)" && go vet ./... && go test ./...'
+# Keep the module cache deletable by its owner.
+env = { GOFLAGS = "-modcacherw" }
+
+[example]
+source = "greeting/greeting.go"
+target = "{kebab}/greeting.Greet"
+
+[files]
+"go.mod" = "go.mod.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"greeting/greeting.go" = "greeting.go.j2"
+"spec_test.go" = "spec_test.go.j2"

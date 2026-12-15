@@ -1,0 +1,32 @@
+// Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+
+namespace {{ pascal }};
+
+public interface IEvents
+{
+    void Publish(string name);
+}
+
+public sealed record GreetRequest(string Name);
+
+public sealed record Greeting(string Message);
+
+/// <summary>An error from the spec's error catalog: <see cref="Code"/> is its code.</summary>
+public sealed class GreetingException(string code, string message) : Exception(message)
+{
+    public string Code { get; } = code;
+}
+
+public static class Greeter
+{
+    public static Greeting Greet(GreetRequest request, IEvents? events = null)
+    {
+        var name = request.Name.Trim();
+        if (name.Length == 0)
+        {
+            throw new GreetingException("EMPTY_NAME", "the name is blank");
+        }
+        events?.Publish("Greeted");
+        return new Greeting($"Hello, {name}!");
+    }
+}

@@ -1,0 +1,8 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org"
+
+gem "rspec", "~> 3.13"
+gem "rubocop", "~> 1.80", require: false
+# sdd is vendored in {{ vendor_dir }} (refresh it with `sdd vendor`).
+gem "sdd", path: "{{ vendor_dir }}/src/sdd/runtimes/ruby"

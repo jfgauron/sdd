@@ -1,0 +1,9 @@
+# frozen_string_literal: true
+
+# For the runtime's own checks: `bundle install && bundle exec rubocop && bundle exec rspec`.
+source "https://rubygems.org"
+
+gemspec
+
+gem "rspec", "~> 3.13"
+gem "rubocop", "~> 1.80", require: false

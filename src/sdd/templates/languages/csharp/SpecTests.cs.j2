@@ -1,0 +1,49 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// `dotnet test` runs them. Rules for writing them: `sdd guide`.
+
+using NUnit.Framework;
+using Sdd;
+
+namespace {{ pascal }}.Tests;
+
+/// <summary>Test double that reports to the sdd effects recorder.</summary>
+internal sealed class FakeEvents(Effects effects) : IEvents
+{
+    public void Publish(string name) => effects.Event(name);
+}
+
+public class SpecTests : SpecFixture<SpecTests>
+{
+    protected override Runner Configure(Runner runner) => runner
+        .Specs("spec")
+        .Strict()
+        // Bindings: how the tests generated from the spec call the code.
+        .Rule("BR-001", row => new
+        {
+            message = Greeter.Greet(new GreetRequest(row.Get<string>("name"))).Message,
+        })
+        // Requirement tests.
+        .Test("FR-001", GreetAPersonByName)
+        .Test("FR-002", ABlankNameIsRejected);
+
+    private static void GreetAPersonByName(SpecContext ctx)
+    {
+        var events = new FakeEvents(ctx.Effects);
+        var request = new GreetRequest("Ada");
+
+        var greeting = ctx.Contract("greet").Call(request, r => Greeter.Greet(r, events));
+
+        Assert.That(greeting.Message, Is.EqualTo("Hello, Ada!"));
+        ctx.Effects.Verify();
+    }
+
+    private static void ABlankNameIsRejected(SpecContext ctx)
+    {
+        var events = new FakeEvents(ctx.Effects);
+        var request = new GreetRequest("   ");
+
+        ctx.Contract("greet").ExpectError("ERR-001", request, r => Greeter.Greet(r, events));
+
+        ctx.Effects.Verify();
+    }
+}

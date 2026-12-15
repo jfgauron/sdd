@@ -1,0 +1,46 @@
+// Package greeting is the example feature created by `sdd init`
+// (spec: spec/greeting.spec.yaml). Replace it.
+package greeting
+
+import "strings"
+
+// Events publishes domain events.
+type Events interface {
+	Publish(name string)
+}
+
+// GreetRequest is the input of Greet.
+type GreetRequest struct {
+	Name string `json:"name"`
+}
+
+// Greeting is the output of Greet.
+type Greeting struct {
+	Message string `json:"message"`
+}
+
+// Error is a greeting error. Code is its code in the spec's error catalog.
+type Error struct {
+	code    string
+	message string
+}
+
+func (e *Error) Error() string { return e.message }
+
+// Code is the spec's error code for this error.
+func (e *Error) Code() string { return e.code }
+
+// ErrEmptyName is returned when the name is empty or only whitespace.
+var ErrEmptyName = &Error{code: "EMPTY_NAME", message: "the name is empty"}
+
+// Greet returns a greeting for request.Name. events may be nil.
+func Greet(request GreetRequest, events Events) (Greeting, error) {
+	name := strings.TrimSpace(request.Name)
+	if name == "" {
+		return Greeting{}, ErrEmptyName
+	}
+	if events != nil {
+		events.Publish("Greeted")
+	}
+	return Greeting{Message: "Hello, " + name + "!"}, nil
+}

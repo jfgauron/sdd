@@ -1,0 +1,25 @@
+# {{ name }}
+
+This project uses spec-driven development with sdd. The specs in `spec/` are the source of truth,
+and the test suite enforces them.
+
+sdd {{ sdd_version }} is vendored in `{{ vendor_dir }}/` (the CLI, and the Go module `sdd.local/sdd` in
+`{{ vendor_dir }}/src/sdd/runtimes/go`, used through a `replace` directive in `go.mod`): the project
+depends on no copy of sdd outside itself. The devcontainer installs the CLI; elsewhere, run
+`pip install ./{{ vendor_dir }}` (Python 3.11+) and `go mod tidy`.
+
+## Getting started
+
+Open the folder in VS Code and choose **Reopen in Container**. Then:
+
+```bash
+{{ test_command }}                      # check the code against the specs (every spec item needs a passing test)
+sdd new <feature-name> -d spec        # start a new feature spec
+sdd validate spec                     # check the specs
+sdd context spec/<file> FR-001        # the part of a spec needed for one task
+sdd render spec -o docs/spec          # human-readable docs
+sdd guide                             # rules for writing specs and tests
+```
+
+`spec/greeting.spec.yaml` is a small working example: its code is in `greeting/greeting.go` and its
+tests and bindings are in `spec_test.go`. Replace them once you have your own features.

@@ -1,0 +1,21 @@
+cmake_minimum_required(VERSION 3.20)
+project({{ package }} LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# The application code.
+add_library({{ package }} src/greeting.cpp)
+target_include_directories({{ package }} PUBLIC src)
+if(NOT MSVC)
+  target_compile_options({{ package }} PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+# Spec tests: generated from spec/ plus the requirement tests in tests/spec.cpp.
+# The sdd C++ runtime is vendored in {{ vendor_dir }} (refresh it with `sdd vendor`).
+add_subdirectory({{ vendor_dir }}/src/sdd/runtimes/cpp sdd EXCLUDE_FROM_ALL)
+enable_testing()
+add_executable(spec_tests tests/spec.cpp)
+target_link_libraries(spec_tests PRIVATE {{ package }} sdd::runtime)
+add_test(NAME spec COMMAND spec_tests WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

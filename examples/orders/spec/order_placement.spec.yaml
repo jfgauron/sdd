@@ -1,0 +1,241 @@
+spec_version: 1
+feature: order-placement
+title: Order placement
+owner: checkout-team
+status: draft
+summary: |
+  Customers turn the contents of their cart into an order. Placing an order
+  reserves stock, empties the cart and notifies downstream systems through an
+  `OrderPlaced` event. Large orders are held for manual approval.
+
+requirements:
+  FR-001:
+    title: Place an order for in-stock items
+    contract: place_order
+    rules: [BR-001, BR-002]
+    states: [order]
+    description: |
+      An authenticated customer can place an order for the items in their cart
+      when every item is in stock. The order total is the sum of
+      `quantity × unit_price_cents` over all lines.
+    rationale: |
+      Reserving stock at order time, rather than at payment time, prevents
+      overselling during flash sales.
+    scenarios:
+      - name: Happy path
+        given: a customer whose cart holds 2 units of an in-stock item priced 2500 cents
+        when: the customer places the order
+        then:
+          - an order is returned with status "pending" and total_cents 5000
+          - 2 units are reserved in inventory
+          - the cart is empty
+    side_effects:
+      db:
+        orders: +1
+        order_lines: +1
+        carts: emptied
+      events: [OrderPlaced]
+      external_calls:
+        - service: inventory
+          operation: reserve
+          count: any
+          when: once per order line
+      cache_invalidated: ["cart:{customer_id}"]
+
+  FR-002:
+    title: Reject an order for an empty cart
+    contract: place_order
+    rules: [BR-001]
+    description: Placing an order with an empty cart is rejected before anything is written.
+    scenarios:
+      - given: a customer whose cart is empty
+        when: the customer places the order
+        then: the request fails with ERR-001
+    side_effects: {}
+    errors: [ERR-001]
+
+  FR-003:
+    title: Reject an order when stock is insufficient
+    contract: place_order
+    description: |
+      If any line cannot be reserved, the whole order is rejected and every
+      reservation already made for it is released. Orders are all-or-nothing.
+    scenarios:
+      - given:
+          - a customer whose cart holds 1 unit of item B, then 3 units of item A
+          - only 2 units of item A are in stock
+        when: the customer places the order
+        then:
+          - the request fails with ERR-002
+          - no stock remains reserved for this request
+          - the cart is unchanged
+    side_effects:
+      external_calls:
+        - service: inventory
+          operation: reserve
+          count: any
+          when: once per line, until one fails
+        - service: inventory
+          operation: release
+          count: any
+          when: for each line reserved before the failure
+    errors: [ERR-002]
+
+  FR-004:
+    title: Idempotent retries
+    contract: place_order
+    priority: should
+    description: |
+      A request that repeats an `idempotency_key` already used by the same
+      customer returns the original order instead of creating a new one.
+    rationale: Clients retry on timeouts; a retry must never charge or ship twice.
+    scenarios:
+      - given: a customer who placed an order with idempotency_key "retry-key-123"
+        when: the customer places an order again with idempotency_key "retry-key-123"
+        then: the original order is returned unchanged
+    side_effects: {}
+
+  FR-005:
+    title: Cancel an order before payment
+    contract: cancel_order
+    states: [order]
+    description: |
+      A customer can cancel their own order while it is `pending` or
+      `awaiting_approval`. Reserved stock is released.
+    scenarios:
+      - given: a customer with a pending order
+        when: the customer cancels it with reason "changed my mind"
+        then:
+          - the order status is "cancelled"
+          - its reserved stock is released
+      - name: Too late to cancel
+        given: a customer with a shipped order
+        when: the customer cancels it
+        then: the request fails with ERR-003 and the order is unchanged
+    side_effects:
+      db:
+        orders: updated
+      events: [OrderCancelled]
+      external_calls:
+        - service: inventory
+          operation: release
+          count: any
+          when: once per order line
+      cache_invalidated: ["order:{order_id}"]
+    errors: [ERR-003, ERR-005]
+
+contracts:
+  place_order:
+    kind: function
+    target: orders.service:OrderService.place_order
+    description: Converts the caller's cart into an order.
+    input: { $ref: schemas/place_order_request.json }
+    output: { $ref: schemas/order.json }
+    raises: [ERR-001, ERR-002, ERR-004, ERR-006, ERR-007]
+
+  cancel_order:
+    kind: function
+    target: orders.service:OrderService.cancel_order
+    description: Cancels one of the caller's orders.
+    input:
+      type: object
+      additionalProperties: false
+      required: [order_id]
+      properties:
+        order_id: { type: string, format: uuid }
+        reason: { type: string, maxLength: 500, description: Free text shown to support agents. }
+    output: { $ref: schemas/order.json }
+    raises: [ERR-003, ERR-005, ERR-007]
+
+rules:
+  BR-001:
+    title: Large orders need manual approval
+    description: |
+      Orders above 1,000.00 (100000 cents) are created in `awaiting_approval`
+      instead of `pending`. The threshold itself is accepted automatically.
+    inputs: [line_count, total_cents]
+    outputs: [outcome, status]
+    decision_table:
+      - { line_count: 0, total_cents: 0, outcome: rejected, error: ERR-001 }
+      - { line_count: 1, total_cents: 5000, outcome: accepted, status: pending }
+      - { line_count: 3, total_cents: 100000, outcome: accepted, status: pending }
+      - { line_count: 1, total_cents: 100001, outcome: accepted, status: awaiting_approval }
+
+  BR-002:
+    title: Quantity per line is between 1 and 10
+    description: Each order line must request at least 1 and at most 10 units.
+    inputs: [quantity]
+    outputs: [outcome]
+    decision_table:
+      - { quantity: 0, outcome: rejected, error: ERR-006 }
+      - { quantity: 1, outcome: accepted }
+      - { quantity: 10, outcome: accepted }
+      - { quantity: 11, outcome: rejected, error: ERR-006 }
+
+states:
+  order:
+    description: Lifecycle of an order from placement to completion.
+    initial: [pending, awaiting_approval]
+    transitions:
+      awaiting_approval: [pending, cancelled]
+      pending: [paid, cancelled]
+      paid: [shipped, refunded]
+      shipped: []
+      cancelled: []
+      refunded: []
+
+errors:
+  ERR-001:
+    title: Empty cart
+    code: CART_EMPTY
+    when: The caller's cart has no lines.
+    http_status: 422
+  ERR-002:
+    title: Insufficient stock
+    code: OUT_OF_STOCK
+    when: At least one line cannot be fully reserved.
+    http_status: 409
+    retryable: true
+  ERR-003:
+    title: Order can no longer be cancelled
+    code: ORDER_NOT_CANCELLABLE
+    when: The order is not in pending or awaiting_approval.
+    http_status: 409
+  ERR-004:
+    title: Inventory unavailable
+    code: DEPENDENCY_UNAVAILABLE
+    when: The inventory service times out or returns a 5xx.
+    http_status: 503
+    retryable: true
+  ERR-005:
+    title: Order not found
+    code: ORDER_NOT_FOUND
+    when: The order does not exist or belongs to another customer (the two cases are indistinguishable).
+    http_status: 404
+  ERR-006:
+    title: Invalid quantity
+    code: INVALID_QUANTITY
+    when: A line's quantity is outside 1..10.
+    http_status: 422
+  ERR-007:
+    title: Forbidden
+    code: FORBIDDEN
+    when: The caller's role may not call this contract (see the authorization matrix).
+    http_status: 403
+
+security:
+  authentication: Bearer token. The customer id comes from the token, never from the request body.
+  authz:
+    customer: [place_order, cancel_order]
+    support_agent: [cancel_order]
+    guest: []
+  denied_error: ERR-007
+  sensitive_fields: [shipping_address, payment_method_id]
+  policies:
+    - A customer can only see or cancel their own orders; other customers' orders return ERR-005.
+    - Authorization is checked before anything else, so a denied call has no side effects.
+    - Error messages never include stock levels of other products.
+
+performance:
+  place_order: { p95_ms: 200, p99_ms: 500, throughput_rps: 50 }
+  cancel_order: { p95_ms: 100 }

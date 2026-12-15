@@ -1,0 +1,67 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// The test command (see README.md) runs them. Rules for writing them: `sdd guide`.
+// The code under test is C; the tests are C++ (GoogleTest and the sdd C++ runtime).
+{% raw %}
+#include <sdd/sdd.hpp>
+
+#include "greeting.h"
+
+namespace {
+
+/// Test double that reports to the sdd effects recorder.
+struct FakeEvents {
+  explicit FakeEvents(sdd::Effects effects) : effects(std::move(effects)) {}
+
+  static void publish(void* context, const char* name) {
+    static_cast<FakeEvents*>(context)->effects.event(name);
+  }
+
+  sdd::Effects effects;
+  greeting_events c{&FakeEvents::publish, this};
+};
+
+/// Calls greet with a JSON request ({"name": ...}); returns {"message": ...} or the
+/// spec error the C error code stands for.
+sdd::Result<sdd::json> greet_json(const sdd::json& request, const greeting_events* events) {
+  greeting out;
+  greeting_error error = greet(request.at("name").get<std::string>().c_str(), events, &out);
+  if (error != GREETING_OK) return sdd::error(greeting_error_code(error));
+  return sdd::json{{"message", out.message}};
+}
+
+}  // namespace
+
+SDD_TEST("FR-001", greet_a_person_by_name) {
+  FakeEvents events(ctx.effects());
+  sdd::json request = {{"name", "Ada"}};
+
+  sdd::json greeting = ctx.contract("greet").call(
+      request, [&](const sdd::json& r) { return greet_json(r, &events.c); });
+
+  EXPECT_EQ(greeting.at("message").get<std::string>(), "Hello, Ada!");
+  ctx.effects().verify();
+}
+
+SDD_TEST("FR-002", a_blank_name_is_rejected) {
+  FakeEvents events(ctx.effects());
+  sdd::json request = {{"name", "   "}};
+
+  ctx.contract("greet").expect_error("ERR-001", request,
+                                     [&](const sdd::json& r) { return greet_json(r, &events.c); });
+
+  ctx.effects().verify();
+}
+
+int main(int argc, char** argv) {
+  return sdd::Runner()
+      .specs({"spec"})
+      .strict(true)
+      // Bindings: how the tests generated from the spec call the code.
+      .rule("BR-001",
+            [](const sdd::Row& row) {
+              return greet_json({{"name", row.get<std::string>("name")}}, nullptr);
+            })
+      // Requirement tests: the SDD_TEST functions above.
+      .run(argc, argv);
+}
+{% endraw %}

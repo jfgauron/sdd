@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- A project-like PHPUnit run on calc.spec.yaml, driven by tests/PHPUnitIntegrationTest.php. -->
+<phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:noNamespaceSchemaLocation="../../../vendor/phpunit/phpunit/phpunit.xsd"
+         bootstrap="../../../vendor/autoload.php"
+         cacheResult="false"
+         displayDetailsOnSkippedTests="true">
+    <testsuites>
+        <testsuite name="calc">
+            <file>CalcSpecTest.php</file>
+        </testsuite>
+    </testsuites>
+    <extensions>
+        <bootstrap class="Sdd\PHPUnit\Extension"/>
+    </extensions>
+</phpunit>

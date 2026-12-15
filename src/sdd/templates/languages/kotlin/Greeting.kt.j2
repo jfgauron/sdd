@@ -1,0 +1,23 @@
+// Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+package {{ package }}.greeting
+
+/** Where events are published. */
+fun interface Events {
+    fun publish(name: String)
+}
+
+data class GreetRequest(val name: String)
+
+data class Greeting(val message: String)
+
+/** An error from the spec's error catalog, identified by its [code]. */
+class GreetingException(val code: String, message: String) : Exception(message)
+
+fun greet(request: GreetRequest, events: Events? = null): Greeting {
+    val name = request.name.trim()
+    if (name.isEmpty()) {
+        throw GreetingException("EMPTY_NAME", "the name is blank")
+    }
+    events?.publish("Greeted")
+    return Greeting("Hello, $name!")
+}

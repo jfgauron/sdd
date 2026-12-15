@@ -1,0 +1,61 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// `go test -v ./...` runs them. Rules for writing them: `sdd guide`.
+package {{ package }}_test
+
+import (
+	"fmt"
+	"testing"
+
+	"sdd.local/sdd"
+
+	"{{ kebab }}/greeting"
+)
+
+// fakeEvents is a test double that reports to the sdd effects recorder.
+type fakeEvents struct{ effects *sdd.Effects }
+
+func (f fakeEvents) Publish(name string) { f.effects.Event(name) }
+
+func greetAPersonByName(ctx *sdd.Context) error {
+	events := fakeEvents{ctx.Effects()}
+	request := greeting.GreetRequest{Name: "Ada"}
+
+	got, err := sdd.Call(ctx.Contract("greet"), request,
+		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, events) })
+	if err != nil {
+		return err
+	}
+
+	if got.Message != "Hello, Ada!" {
+		return fmt.Errorf("message: expected %q, got %q", "Hello, Ada!", got.Message)
+	}
+	return ctx.Effects().Verify()
+}
+
+func aBlankNameIsRejected(ctx *sdd.Context) error {
+	events := fakeEvents{ctx.Effects()}
+	request := greeting.GreetRequest{Name: "   "}
+
+	err := sdd.ExpectError(ctx.Contract("greet"), "ERR-001", request,
+		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, events) })
+	if err != nil {
+		return err
+	}
+
+	return ctx.Effects().Verify()
+}
+
+func TestSpec(t *testing.T) {
+	sdd.New().
+		Specs("spec").
+		Strict(true).
+		// Bindings: how the tests generated from the spec call the code.
+		Rule("BR-001", func(row *sdd.Row) (any, error) {
+			g, err := greeting.Greet(greeting.GreetRequest{Name: row.String("name")}, nil)
+			return map[string]any{"message": g.Message}, err
+		}).
+		// Requirement tests.
+		Test("FR-001", "greet_a_person_by_name", greetAPersonByName).
+		Test("FR-002", "a_blank_name_is_rejected", aBlankNameIsRejected).
+		Run(t)
+}

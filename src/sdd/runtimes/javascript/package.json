@@ -1,0 +1,24 @@
+{
+  "name": "sdd",
+  "version": "0.1.0",
+  "description": "JavaScript/TypeScript runtime for sdd specs: generated tests, effects recorder, contract guard, coverage (node:test).",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "types": "./index.d.ts",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "dependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  }
+}

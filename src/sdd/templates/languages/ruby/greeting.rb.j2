@@ -1,0 +1,25 @@
+# frozen_string_literal: true
+
+module {{ pascal }}
+  # Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+  module Greeting
+    # A catalog error: `code` matches an error code in the spec.
+    class Error < StandardError
+      attr_reader :code
+
+      def initialize(code, message)
+        super(message)
+        @code = code
+      end
+    end
+
+    # `events` is anything with `publish(name)`.
+    def self.greet(name, events: nil)
+      name = name.strip
+      raise Error.new("EMPTY_NAME", "the name is empty") if name.empty?
+
+      events&.publish("Greeted")
+      { message: "Hello, #{name}!" }
+    end
+  end
+end

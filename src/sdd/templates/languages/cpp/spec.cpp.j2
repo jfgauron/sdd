@@ -1,0 +1,73 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// The test command (see README.md) runs them. Rules for writing them: `sdd guide`.
+#include <sdd/sdd.hpp>
+
+#include "greeting.hpp"
+
+namespace {{ package }} {
+// How the contract guard sees requests and results (JSON checked against the spec).
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(GreetRequest, name)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(Greeting, message)
+}  // namespace {{ package }}
+
+namespace {
+
+using namespace {{ package }};
+
+/// Test double that reports to the sdd effects recorder.
+class FakeEvents : public Events {
+ public:
+  explicit FakeEvents(sdd::Effects effects) : effects_(std::move(effects)) {}
+  void publish(const std::string& name) override { effects_.event(name); }
+
+ private:
+  sdd::Effects effects_;
+};
+
+/// Calls greet, turning a GreetingError into the spec error it stands for.
+sdd::Result<Greeting> checked_greet(const GreetRequest& request, Events* events) {
+  try {
+    return greet(request, events);
+  } catch (const GreetingError& e) {
+    return sdd::error(e.code(), e.what());
+  }
+}
+
+}  // namespace
+
+SDD_TEST("FR-001", greet_a_person_by_name) {
+  FakeEvents events(ctx.effects());
+  GreetRequest request{"Ada"};
+
+  Greeting greeting = ctx.contract("greet").call(
+      request, [&](const GreetRequest& r) { return checked_greet(r, &events); });
+
+  EXPECT_EQ(greeting.message, "Hello, Ada!");
+  ctx.effects().verify();
+}
+
+SDD_TEST("FR-002", a_blank_name_is_rejected) {
+  FakeEvents events(ctx.effects());
+  GreetRequest request{"   "};
+
+  ctx.contract("greet").expect_error(
+      "ERR-001", request, [&](const GreetRequest& r) { return checked_greet(r, &events); });
+
+  ctx.effects().verify();
+}
+
+{% raw %}int main(int argc, char** argv) {
+  return sdd::Runner()
+      .specs({"spec"})
+      .strict(true)
+      // Bindings: how the tests generated from the spec call the code.
+      .rule("BR-001",
+            [](const sdd::Row& row) -> sdd::Result<sdd::json> {
+              auto greeting = checked_greet(GreetRequest{row.get<std::string>("name")}, nullptr);
+              if (!greeting) return greeting.error();
+              return sdd::json{{"message", greeting.value().message}};
+            })
+      // Requirement tests: the SDD_TEST functions above.
+      .run(argc, argv);
+}
+{% endraw %}

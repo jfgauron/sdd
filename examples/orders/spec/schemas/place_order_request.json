@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PlaceOrderRequest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["cart_id", "shipping_address", "payment_method_id"],
+  "properties": {
+    "cart_id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "The cart to turn into an order."
+    },
+    "shipping_address": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line1", "city", "country"],
+      "properties": {
+        "line1": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "line2": { "type": "string", "maxLength": 200 },
+        "city": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "postal_code": { "type": "string", "maxLength": 20 },
+        "country": {
+          "type": "string",
+          "pattern": "^[A-Z]{2}$",
+          "description": "ISO 3166-1 alpha-2 code."
+        }
+      }
+    },
+    "payment_method_id": {
+      "type": "string",
+      "description": "Tokenized payment method. Never a raw card number."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 8,
+      "maxLength": 64,
+      "description": "Retries with the same key return the original order."
+    }
+  }
+}

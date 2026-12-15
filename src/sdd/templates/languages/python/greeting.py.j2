@@ -1,0 +1,25 @@
+"""Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it."""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+
+class Events(Protocol):
+    def publish(self, name: str) -> None: ...
+
+
+class GreetingError(Exception):
+    """A catalog error: `code` matches an error code in the spec."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def greet(name: str, events: Events | None = None) -> dict[str, str]:
+    if not name.strip():
+        raise GreetingError("EMPTY_NAME", "the name is empty")
+    if events is not None:
+        events.publish("Greeted")
+    return {"message": f"Hello, {name.strip()}!"}

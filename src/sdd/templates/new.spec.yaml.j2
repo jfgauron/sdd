@@ -1,0 +1,93 @@
+# Fill this spec from top to bottom and run `sdd validate {{ filename }}` after each section.
+# Define errors, contracts, rules and states before the requirements that reference them.
+# Replace every TODO, and delete any example entry you do not need. Rules: `sdd guide`.
+spec_version: 1
+feature: {{ feature }}
+title: {{ title | yaml_str }}
+owner: TODO-team
+status: draft
+summary: |
+  TODO: two or three sentences saying what this feature does and for whom.
+
+# Error catalog: one entry per distinct failure condition.
+errors:
+  ERR-001:
+    title: TODO short name
+    code: TODO_ERROR_CODE
+    when: TODO the exact condition that produces this error.
+    http_status: 422
+    retryable: false
+
+# Interfaces. input and output are JSON Schema, inline or { $ref: schemas/file.json }.
+contracts:
+  do_something:
+    kind: function  # function | http | event | cli
+    target: package.module:do_something
+    description: TODO what calling this does.
+    input:
+      type: object
+      additionalProperties: false
+      required: [example_field]
+      properties:
+        example_field: { type: string, minLength: 1, description: TODO }
+    output:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+    raises: [ERR-001]
+
+# Business rules as decision tables. Use concrete values and include the boundaries.
+# Every row lists every input; outputs and error are optional in each row.
+rules:
+  BR-001:
+    title: TODO rule name
+    description: TODO the rule in one sentence.
+    inputs: [example_input]
+    outputs: [outcome]
+    decision_table:
+      - { example_input: 0, outcome: rejected, error: ERR-001 }
+      - { example_input: 1, outcome: accepted }
+
+# State machines. Terminal states map to []. Any transition not listed is forbidden.
+states:
+  example_entity:
+    description: TODO what this entity is.
+    initial: [created]
+    transitions:
+      created: [done]
+      done: []
+
+# Functional requirements, with concrete scenarios. Reference only what is defined above.
+requirements:
+  FR-001:
+    title: TODO the behaviour in a few words
+    priority: must  # must | should | could
+    contract: do_something
+    rules: [BR-001]
+    states: [example_entity]
+    description: |
+      TODO the expected behaviour in detail.
+    scenarios:
+      - name: TODO
+        given: TODO the starting situation, with concrete values
+        when: TODO the action
+        then:
+          - TODO an observable outcome
+    # Omit side_effects if they are unknown. Write `side_effects: {}` if there must be none.
+    side_effects:
+      db: { example_table: +1 }  # a row delta like +1 / -1, or a word like updated
+      events: [ExampleHappened]  # each exactly once; or { name: X, count: 2 } / count: any
+      external_calls:  # count: a number (default 1) or any (at least once)
+        - { service: example_service, operation: example_call, count: 1 }
+    errors: [ERR-001]
+
+security:
+  authentication: TODO how callers are identified.
+  authz:  # role -> contracts it may call; everything else is denied
+    user: [do_something]
+  # denied_error: ERR-002  # the catalog error raised when a role may not call a contract
+  sensitive_fields: []
+  policies: []
+
+performance:
+  do_something: { p95_ms: 200 }

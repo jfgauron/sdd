@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sdd"
+version = "0.1.0"
+description = "Spec-driven development for 12 languages: YAML specs are the source of truth for docs and tests."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "pydantic>=2.7",
+  "PyYAML>=6.0",
+  "Jinja2>=3.1",
+  "jsonschema>=4.18",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8",
+  "ruff>=0.5",
+]
+
+[project.scripts]
+sdd = "sdd.cli:main"
+
+[project.entry-points.pytest11]
+sdd = "sdd.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sdd"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".cache", "*.md"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/test_pytest_plugin.py" = ["E501"]  # embedded source snippets

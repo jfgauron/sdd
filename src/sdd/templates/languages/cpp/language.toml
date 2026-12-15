@@ -1,0 +1,34 @@
+# How `sdd init --language cpp` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "C++"
+rank = 6
+detect = ["CMakeLists.txt"]
+runtime = "cpp"
+
+[toolchain]
+command = "cmake"
+
+[devcontainer]
+post_create = "cmake -S . -B build -G Ninja"
+extensions = ["ms-vscode.cpptools", "ms-vscode.cmake-tools", "xaver.clang-format"]
+
+[commands]
+# --fresh reconfigures from scratch (a copied or moved project keeps working).
+test = "cmake -S . -B build -G Ninja --fresh --log-level=WARNING && cmake --build build && ./build/spec_tests"
+check = ["clang-format --dry-run --Werror src/*.cpp src/*.hpp tests/*.cpp"]
+runtime_test = "clang-format --dry-run --Werror include/sdd/*.hpp src/*.cpp tests/*.cpp && cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure"
+
+[example]
+source = "src/greeting.cpp"
+target = "{package}::greet"
+
+[files]
+"CMakeLists.txt" = "CMakeLists.txt.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+".clang-format" = "clang-format.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/greeting.hpp" = "greeting.hpp.j2"
+"src/greeting.cpp" = "greeting.cpp.j2"
+"tests/spec.cpp" = "spec.cpp.j2"

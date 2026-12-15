@@ -1,0 +1,31 @@
+// Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+
+export interface Events {
+  publish(name: string): void;
+}
+
+export interface GreetRequest {
+  name: string;
+}
+
+export interface Greeting {
+  message: string;
+}
+
+/** An error carrying the spec's error code (`code`). */
+export class GreetingError extends Error {
+  readonly code: string;
+
+  constructor(code: string, message: string) {
+    super(message);
+    this.name = "GreetingError";
+    this.code = code;
+  }
+}
+
+export function greet(request: GreetRequest, events: Events | null = null): Greeting {
+  const name = request.name.trim();
+  if (!name) throw new GreetingError("EMPTY_NAME", "the name is blank");
+  events?.publish("Greeted");
+  return { message: `Hello, ${name}!` };
+}

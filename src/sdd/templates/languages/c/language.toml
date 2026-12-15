@@ -1,0 +1,35 @@
+# How `sdd init --language c` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py. The code is C; its tests are C++
+# (GoogleTest and the C++ runtime in runtimes/cpp).
+title = "C"
+rank = 7
+detect = ["CMakeLists.txt", "src/*.c"]
+runtime = "cpp"
+
+[toolchain]
+command = "cmake"
+
+[devcontainer]
+post_create = "cmake -S . -B build -G Ninja"
+extensions = ["ms-vscode.cpptools", "ms-vscode.cmake-tools", "xaver.clang-format"]
+
+[commands]
+# --fresh reconfigures from scratch (a copied or moved project keeps working).
+test = "cmake -S . -B build -G Ninja --fresh --log-level=WARNING && cmake --build build && ./build/spec_tests"
+check = ["clang-format --dry-run --Werror src/*.c src/*.h tests/*.cpp"]
+runtime_test = "clang-format --dry-run --Werror include/sdd/*.hpp src/*.cpp tests/*.cpp && cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure"
+
+[example]
+source = "src/greeting.c"
+target = "greet"
+
+[files]
+"CMakeLists.txt" = "CMakeLists.txt.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+".clang-format" = "clang-format.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/greeting.h" = "greeting.h.j2"
+"src/greeting.c" = "greeting.c.j2"
+"tests/spec.cpp" = "spec.cpp.j2"

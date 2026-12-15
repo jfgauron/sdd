@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Run the sdd command line in Docker, on the current directory, as you.
+#
+#   scripts/sdd init billing-service --language go
+#   scripts/sdd validate spec
+#
+# Tip: alias sdd="$PWD/scripts/sdd" (run from this repo), then use `sdd ...` anywhere.
+# Paths must be inside the current directory: only it is mounted (at the same path, so
+# paths in messages are the real ones).
+set -euo pipefail
+
+IMAGE="$("$(dirname "${BASH_SOURCE[0]}")/sdd-image.sh")"
+tty=()
+if [[ -t 0 && -t 1 ]]; then
+  tty=(-it)
+fi
+exec docker run --rm "${tty[@]}" \
+  -u "$(id -u):$(id -g)" \
+  -v "$PWD":"$PWD" -w "$PWD" \
+  -e SDD_BIN -e NO_COLOR \
+  "$IMAGE" "$@"

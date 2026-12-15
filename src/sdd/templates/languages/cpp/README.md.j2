@@ -1,0 +1,29 @@
+# {{ name }}
+
+This project uses spec-driven development with sdd. The specs in `spec/` are the source of truth,
+and the test suite enforces them.
+
+sdd {{ sdd_version }} is vendored in `{{ vendor_dir }}/` (the CLI, and the C++ test runtime in
+`{{ vendor_dir }}/src/sdd/runtimes/cpp`): the project depends on nothing outside itself. The
+devcontainer installs the CLI and the toolchain (CMake, Ninja, GCC, GoogleTest, nlohmann/json,
+valijson); elsewhere, run `pip install ./{{ vendor_dir }}` (Python 3.11+). Without the system
+libraries, CMake downloads them.
+
+## Getting started
+
+Open the folder in VS Code and choose **Reopen in Container**. Then:
+
+```bash
+{{ test_command }}   # check the code against the specs (every spec item needs a passing test)
+sdd new <feature-name> -d spec        # start a new feature spec
+sdd validate spec                     # check the specs
+sdd context spec/<file> FR-001        # the part of a spec needed for one task
+sdd render spec -o docs/spec          # human-readable docs
+sdd guide                             # rules for writing specs and tests
+```
+
+`./build/spec_tests BR-001` runs only the tests whose name contains `BR-001` (GoogleTest flags
+such as `--gtest_filter` work too).
+
+`spec/greeting.spec.yaml` is a small working example: its code is in `src/greeting.cpp` and its
+tests and bindings are in `tests/spec.cpp`. Replace them once you have your own features.

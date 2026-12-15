@@ -1,0 +1,36 @@
+/* Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it. */
+#ifndef {{ package | upper }}_GREETING_H
+#define {{ package | upper }}_GREETING_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Where events go: `publish(context, name)`. */
+typedef struct greeting_events {
+  void (*publish)(void *context, const char *name);
+  void *context;
+} greeting_events;
+
+typedef enum greeting_error {
+  GREETING_OK = 0,
+  GREETING_EMPTY_NAME, /* the name is empty or blank */
+} greeting_error;
+
+#define GREETING_MESSAGE_SIZE 512
+
+typedef struct greeting {
+  char message[GREETING_MESSAGE_SIZE];
+} greeting;
+
+/* Greets `name` into `*out`. `events` may be NULL. Returns GREETING_OK or an error. */
+greeting_error greet(const char *name, const greeting_events *events, greeting *out);
+
+/* The spec's error code for an error ("EMPTY_NAME"). */
+const char *greeting_error_code(greeting_error error);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

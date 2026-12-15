@@ -1,0 +1,38 @@
+{
+    "name": "app/{{ kebab }}",
+    "description": "{{ name }}: spec-driven development with sdd.",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": ">=8.2"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.5",
+        "sdd/sdd": "*@dev"
+    },
+    "repositories": [
+        {
+            "type": "path",
+            "url": "{{ vendor_dir }}/src/sdd/runtimes/php",
+            "options": {
+                "symlink": true
+            }
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "{{ pascal }}\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "{{ pascal }}\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

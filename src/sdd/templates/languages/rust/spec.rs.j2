@@ -1,0 +1,66 @@
+//! Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+//! `cargo test` runs them. Rules for writing them: `sdd guide`.
+
+use std::process::ExitCode;
+
+use sdd::{json, Effects, Runner, TestContext, TestResult};
+
+use {{ package }}::greeting::{greet, Events, GreetRequest};
+
+/// Test double that reports to the sdd effects recorder.
+struct FakeEvents(Effects);
+
+impl Events for FakeEvents {
+    fn publish(&self, name: &str) {
+        self.0.event(name);
+    }
+}
+
+fn greet_a_person_by_name(ctx: &TestContext) -> TestResult {
+    let events = FakeEvents(ctx.effects());
+    let request = GreetRequest { name: "Ada".into() };
+
+    let greeting = ctx
+        .contract("greet")
+        .call(&request, |r| greet(r, Some(&events)).map_err(|e| e.code()))?;
+
+    assert_eq!(greeting.message, "Hello, Ada!");
+    ctx.effects().verify()?;
+    Ok(())
+}
+
+fn a_blank_name_is_rejected(ctx: &TestContext) -> TestResult {
+    let events = FakeEvents(ctx.effects());
+    let request = GreetRequest { name: "   ".into() };
+
+    ctx.contract("greet")
+        .expect_error("ERR-001", &request, |r| {
+            greet(r, Some(&events)).map_err(|e| e.code())
+        })?;
+
+    ctx.effects().verify()?;
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    Runner::new()
+        .specs(&["spec"])
+        .strict(true)
+        // Bindings: how the tests generated from the spec call the code.
+        .rule("BR-001", |row| {
+            let request = GreetRequest {
+                name: row.get("name"),
+            };
+            greet(&request, None)
+                .map(|g| json!({ "message": g.message }))
+                .map_err(|e| e.code())
+        })
+        // Requirement tests.
+        .test("FR-001", "greet_a_person_by_name", greet_a_person_by_name)
+        .test(
+            "FR-002",
+            "a_blank_name_is_rejected",
+            a_blank_name_is_rejected,
+        )
+        .run()
+}

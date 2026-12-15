@@ -1,0 +1,37 @@
+# How `sdd init --language csharp` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "C#"
+rank = 5
+# A solution file (.sln or .slnx) at the root. Not "**/*.csproj": every vendored sdd
+# copy carries the .NET runtime's Sdd.csproj.
+detect = ["*.sln*"]
+runtime = "dotnet"
+
+[toolchain]
+command = "dotnet"
+env = { DOTNET_ROOT = "/usr/share/dotnet", DOTNET_CLI_TELEMETRY_OPTOUT = "1", DOTNET_NOLOGO = "1" }
+path = ["/usr/share/dotnet"]
+
+[devcontainer]
+post_create = "dotnet restore"
+extensions = ["ms-dotnettools.csdevkit"]
+
+[commands]
+test = "dotnet test"
+check = ["dotnet format --verify-no-changes"]
+runtime_test = "dotnet format Sdd.csproj --verify-no-changes && dotnet format tests/Sdd.Tests.csproj --verify-no-changes && dotnet test tests"
+
+[example]
+source = "src/Greeting.cs"
+target = "{pascal}.Greeter.Greet"
+
+[files]
+"{pascal}.slnx" = "slnx.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/{pascal}.csproj" = "csproj.j2"
+"src/Greeting.cs" = "Greeting.cs.j2"
+"tests/{pascal}.Tests.csproj" = "tests.csproj.j2"
+"tests/SpecTests.cs" = "SpecTests.cs.j2"

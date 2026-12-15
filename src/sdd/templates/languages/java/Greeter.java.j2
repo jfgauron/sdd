@@ -1,0 +1,42 @@
+package {{ package }}.greeting;
+
+/** Example feature created by {@code sdd init} (spec: spec/greeting.spec.yaml). Replace it. */
+public final class Greeter {
+    private Greeter() {}
+
+    /** Where events are published. */
+    public interface Events {
+        void publish(String name);
+    }
+
+    public record GreetRequest(String name) {}
+
+    public record Greeting(String message) {}
+
+    /** An error from the spec's error catalog, identified by its {@code code}. */
+    public static final class GreetingException extends Exception {
+        private static final long serialVersionUID = 1L;
+        private final String code;
+
+        public GreetingException(String code, String message) {
+            super(message);
+            this.code = code;
+        }
+
+        /** The spec's error code for this error. */
+        public String code() {
+            return code;
+        }
+    }
+
+    public static Greeting greet(GreetRequest request, Events events) throws GreetingException {
+        String name = request.name().strip();
+        if (name.isEmpty()) {
+            throw new GreetingException("EMPTY_NAME", "the name is blank");
+        }
+        if (events != null) {
+            events.publish("Greeted");
+        }
+        return new Greeting("Hello, " + name + "!");
+    }
+}

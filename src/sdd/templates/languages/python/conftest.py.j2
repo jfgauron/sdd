@@ -1,0 +1,10 @@
+"""Bindings connect the tests generated from spec/ to the code. See `sdd guide`."""
+
+from sdd.testing import rule
+
+from {{ package }}.greeting import greet
+
+
+@rule("BR-001")
+def blank_names(name: str) -> dict[str, str]:
+    return greet(name)

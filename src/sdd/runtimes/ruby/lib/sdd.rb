@@ -1,0 +1,103 @@
+# frozen_string_literal: true
+
+# Ruby runtime for sdd specs.
+#
+# Specs are written in YAML and validated by the `sdd` CLI; this gem reads them (through
+# `sdd export`) and turns them into RSpec examples. In spec/spec_helper.rb:
+#
+#   require "sdd/rspec"
+#
+#   Sdd::RSpec.setup(specs: ["spec"], strict: true)
+#
+#   # Bindings: how the examples generated from the spec call the code.
+#   Sdd.rule("BR-001") { |total_cents:| { status: approve(total_cents) } }   # or raise the row's error
+#   Sdd.state_machine("order", OrderLifecycle.new)   # start(state), apply(entity, target), state_of(entity)
+#   Sdd.performance("place_order") { svc = setup; -> { svc.place_order(...) } }
+#   Sdd.authorization("place_order") { |role, effects| place_as(role, effects) }
+#
+# Requirement tests are ordinary examples tagged with what they verify:
+#
+#   it "places an order", spec: "FR-001" do
+#     place = sdd_contract("place_order") { |input| service.place_order(**input) }
+#     place.call(customer_id: 42)
+#     sdd_effects.verify   # or sdd_effects.assert_none on a failure path
+#   end
+#
+# An example that calls neither is verified automatically when it ends, against each of
+# its requirements that declares side_effects.
+#
+# Errors are matched to the spec's error catalog by code: an exception's `code` (e.g.
+# "CART_EMPTY") must equal an error's `code` or ID ("ERR-001"). Register
+# `Sdd.error_code { |exception| ... }` to read codes some other way.
+module Sdd
+  # A spec violation found by a guard, the effects recorder or a generated example.
+  class Failure < StandardError; end
+
+  # A problem with the configuration (unknown IDs, bindings for unknown items...).
+  class ConfigurationError < StandardError; end
+
+  BINDING_KINDS = %i[rule state_machine performance authorization].freeze
+
+  class << self
+    # Bind a business rule: called once per decision-table row with that row's inputs
+    # (as keyword arguments if the block declares keywords, else as one Hash). Return a
+    # Hash of outputs, or raise the error the row expects.
+    def rule(id, callable = nil, &block)
+      register(:rule, id, callable || block)
+    end
+
+    # Bind a state machine: an object (or class) with start(state), apply(entity, target)
+    # (raise if the transition is refused) and state_of(entity). Every (from, to) pair is tried.
+    def state_machine(name, machine)
+      register(:state_machine, name, machine)
+    end
+
+    # Bind a performance budget: the block does the setup and returns the callable to time.
+    def performance(contract, callable = nil, &block)
+      register(:performance, contract, callable || block)
+    end
+
+    # Bind the authorization matrix for a contract: the block calls it as `role` with
+    # otherwise valid inputs, and wires `effects` into its test doubles (a refused call
+    # must leave it empty).
+    def authorization(contract, callable = nil, &block)
+      register(:authorization, contract, callable || block)
+    end
+
+    # How to read an error code from an exception (default: its `code`).
+    def error_code(&block)
+      @error_code = block
+    end
+
+    def error_code_of(error)
+      return @error_code.call(error) if @error_code
+
+      error.respond_to?(:code) ? error.code : nil
+    end
+
+    def bindings
+      @bindings ||= BINDING_KINDS.to_h { |kind| [kind, {}] }
+    end
+
+    def clear_bindings
+      @bindings = nil
+      @error_code = nil
+    end
+
+    private
+
+    def register(kind, ref, binding)
+      raise ArgumentError, "Sdd.#{kind}(#{ref.inspect}) needs a binding" if binding.nil?
+
+      bindings[kind][ref.to_s] = binding
+    end
+  end
+end
+
+require_relative "sdd/json"
+require_relative "sdd/index"
+require_relative "sdd/effects"
+require_relative "sdd/effects_comparison"
+require_relative "sdd/contract"
+require_relative "sdd/checks"
+require_relative "sdd/suite"

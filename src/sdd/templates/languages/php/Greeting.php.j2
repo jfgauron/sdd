@@ -1,0 +1,24 @@
+<?php
+
+declare(strict_types=1);
+
+namespace {{ pascal }};
+
+/** Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it. */
+final class Greeting
+{
+    /**
+     * @param array{name: string} $request
+     * @return array{message: string}
+     * @throws GreetingError EMPTY_NAME when the name is blank
+     */
+    public static function greet(array $request, ?Events $events = null): array
+    {
+        $name = trim($request['name']);
+        if ($name === '') {
+            throw new GreetingError('EMPTY_NAME', 'the name is empty');
+        }
+        $events?->publish('Greeted');
+        return ['message' => "Hello, {$name}!"];
+    }
+}

@@ -1,0 +1,24 @@
+{
+    "name": "sdd/sdd",
+    "description": "PHP runtime for sdd specs: generated PHPUnit tests, effects recorder, contract guard, coverage.",
+    "type": "library",
+    "license": "MIT",
+    "require": {
+        "php": ">=8.2",
+        "opis/json-schema": "^2.3",
+        "phpunit/phpunit": "^11.5"
+    },
+    "autoload": {
+        "psr-4": {
+            "Sdd\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Sdd\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "sort-packages": true
+    }
+}

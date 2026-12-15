@@ -1,0 +1,30 @@
+title = "JavaScript"
+rank = 1
+detect = ["package.json"]
+runtime = "javascript"
+
+[toolchain]
+command = "node"
+path = ["/usr/local/node/bin"]
+
+[devcontainer]
+post_create = "npm install"
+extensions = ["dbaeumer.vscode-eslint"]
+
+[commands]
+test = "npm test"
+check = ["node --check src/greeting.js"]
+runtime_test = "npm install --no-audit --no-fund && npm test"
+
+[example]
+source = "src/greeting.js"
+target = "src/greeting.js:greet"
+
+[files]
+"package.json" = "package.json.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/greeting.js" = "greeting.js.j2"
+"tests/spec.test.js" = "spec.test.js.j2"

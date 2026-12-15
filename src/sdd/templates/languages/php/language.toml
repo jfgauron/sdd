@@ -1,0 +1,39 @@
+# How `sdd init --language php` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "PHP"
+rank = 8
+detect = ["composer.json"]
+runtime = "php"
+# Composer owns vendor/, so sdd is vendored in third_party/sdd.
+vendor_dir = "third_party/sdd"
+
+[toolchain]
+command = "composer"
+
+[devcontainer]
+post_create = "composer install --no-interaction"
+extensions = ["bmewburn.vscode-intelephense-client"]
+
+[commands]
+test = "vendor/bin/phpunit"
+check = ["composer validate --strict"]
+runtime_test = "composer install --no-interaction --no-progress && vendor/bin/phpunit"
+# Download cache shared between test runs ({cache} is a per-language cache directory).
+env = { COMPOSER_CACHE_DIR = "{cache}/composer" }
+
+[example]
+source = "src/Greeting.php"
+target = "{pascal}\\Greeting::greet"
+
+[files]
+"composer.json" = "composer.json.j2"
+"phpunit.xml" = "phpunit.xml.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"src/Greeting.php" = "Greeting.php.j2"
+"src/GreetingError.php" = "GreetingError.php.j2"
+"src/Events.php" = "Events.php.j2"
+"tests/SpecTest.php" = "SpecTest.php.j2"
+"tests/FakeEvents.php" = "FakeEvents.php.j2"

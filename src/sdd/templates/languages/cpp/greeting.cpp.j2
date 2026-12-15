@@ -1,0 +1,26 @@
+// Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+#include "greeting.hpp"
+
+namespace {{ package }} {
+
+GreetingError::GreetingError(Kind kind) : std::runtime_error("the name is blank"), kind_(kind) {}
+
+const char* GreetingError::code() const noexcept {
+  switch (kind_) {
+    case Kind::EmptyName:
+      return "EMPTY_NAME";
+  }
+  return "UNKNOWN";
+}
+
+Greeting greet(const GreetRequest& request, Events* events) {
+  const char* blank = " \t\n\r\f\v";
+  auto first = request.name.find_first_not_of(blank);
+  if (first == std::string::npos) throw GreetingError(GreetingError::Kind::EmptyName);
+  auto last = request.name.find_last_not_of(blank);
+  std::string name = request.name.substr(first, last - first + 1);
+  if (events) events->publish("Greeted");
+  return Greeting{"Hello, " + name + "!"};
+}
+
+}  // namespace {{ package }}

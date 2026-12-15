@@ -1,0 +1,55 @@
+feature: calc
+title: Calc
+summary: A tiny feature for the runtime's own tests.
+requirements:
+  FR-001:
+    title: Add numbers
+    description: Adds two integers.
+    contract: add
+    scenarios: [{given: 1 and 2, when: they are added, then: the result is 3}]
+    side_effects: {events: [Added]}
+  FR-002:
+    title: Tick the clock
+    description: Ticks twice, reading the clock at least once.
+    scenarios: [{given: a clock, when: it ticks, then: Ticked is emitted twice}]
+    side_effects:
+      events: [{name: Ticked, count: 2}]
+      external_calls: [{service: clock, operation: read, count: any}]
+  FR-003:
+    title: Describe the sum
+    description: Says nothing about side effects.
+    scenarios: [{given: a sum, when: it is described, then: a text is returned}]
+contracts:
+  add:
+    description: Adds two integers.
+    input:
+      type: object
+      additionalProperties: false
+      required: [a, b]
+      properties: {a: {type: integer}, b: {type: integer}}
+    output: {type: integer}
+    raises: [ERR-001, ERR-003]
+rules:
+  BR-001:
+    title: Sign
+    description: The sign of a number below 1000.
+    inputs: [n]
+    outputs: [sign]
+    decision_table:
+      - {n: -5, sign: negative}
+      - {n: 0, sign: zero}
+      - {n: 7, sign: positive}
+      - {n: 1000, error: ERR-001}
+states:
+  door:
+    initial: closed
+    transitions: {closed: [open], open: [closed]}
+errors:
+  ERR-001: {title: Too big, code: TOO_BIG, when: A number is 1000 or more.}
+  ERR-002: {title: Unused, code: UNUSED, when: Never.}
+  ERR-003: {title: Forbidden, code: FORBIDDEN, when: The role may not call it.}
+security:
+  authz: {user: [add], guest: []}
+  denied_error: ERR-003
+performance:
+  add: {p95_ms: 1000}

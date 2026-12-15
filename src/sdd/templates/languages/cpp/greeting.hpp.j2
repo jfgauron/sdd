@@ -1,0 +1,39 @@
+// Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+#pragma once
+
+#include <stdexcept>
+#include <string>
+
+namespace {{ package }} {
+
+class Events {
+ public:
+  virtual ~Events() = default;
+  virtual void publish(const std::string& name) = 0;
+};
+
+struct GreetRequest {
+  std::string name;
+};
+
+struct Greeting {
+  std::string message;
+};
+
+class GreetingError : public std::runtime_error {
+ public:
+  enum class Kind { EmptyName };
+
+  explicit GreetingError(Kind kind);
+  Kind kind() const noexcept { return kind_; }
+  /// The spec's error code for this error.
+  const char* code() const noexcept;
+
+ private:
+  Kind kind_;
+};
+
+/// Returns a greeting for a name; throws GreetingError.
+Greeting greet(const GreetRequest& request, Events* events = nullptr);
+
+}  // namespace {{ package }}

@@ -1,0 +1,16 @@
+# frozen_string_literal: true
+
+# Spec tests: RSpec examples generated from spec/*.spec.yaml by sdd, plus the requirement
+# tests in spec/**/*_spec.rb. `bundle exec rspec` runs them. Rules: `sdd guide`.
+require "sdd/rspec"
+require "{{ package }}"
+
+Sdd::RSpec.setup(specs: ["spec"], strict: true, root: File.expand_path("..", __dir__))
+
+# Bindings: how the examples generated from the spec call the code.
+Sdd.rule("BR-001") { |name:| {{ pascal }}::Greeting.greet(name) }
+
+RSpec.configure do |config|
+  config.disable_monkey_patching!
+  config.expect_with(:rspec) { |expectations| expectations.syntax = :expect }
+end

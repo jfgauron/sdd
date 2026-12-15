@@ -1,0 +1,29 @@
+{
+  "name": "sdd",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "postCreateCommand": "pip install -e '.[dev]' && sdd schema -o schema/spec.schema.json && sdd render examples/orders/spec -o examples/orders/docs",
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "rust-lang.rust-analyzer",
+        "redhat.vscode-yaml",
+        "bierner.markdown-mermaid"
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python",
+        "python.testing.pytestEnabled": true,
+        "yaml.schemas": {
+          "schema/spec.schema.json": "**/*.spec.yaml"
+        }
+      }
+    }
+  },
+  "containerEnv": {
+    "CARGO_TARGET_DIR": "${containerWorkspaceFolder}/.cache/cargo-target"
+  }
+}

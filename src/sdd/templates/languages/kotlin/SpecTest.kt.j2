@@ -1,0 +1,54 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// `mvn test` runs them. Rules for writing them: `sdd guide`.
+package {{ package }}
+
+import {{ package }}.greeting.Events
+import {{ package }}.greeting.GreetRequest
+import {{ package }}.greeting.greet
+import org.junit.jupiter.api.DynamicNode
+import org.junit.jupiter.api.TestFactory
+import sdd.Effects
+import sdd.Runner
+import sdd.TestContext
+import java.util.stream.Stream
+import kotlin.test.assertEquals
+
+/** Test double that reports to the sdd effects recorder. */
+class FakeEvents(private val effects: Effects) : Events {
+    override fun publish(name: String) = effects.event(name)
+}
+
+class SpecTest {
+    private fun greetAPersonByName(ctx: TestContext) {
+        val events = FakeEvents(ctx.effects())
+        val request = GreetRequest(name = "Ada")
+
+        val greeting = ctx.contract("greet").call(request) { greet(it, events) }
+
+        assertEquals("Hello, Ada!", greeting.message)
+        ctx.effects().verify()
+    }
+
+    private fun aBlankNameIsRejected(ctx: TestContext) {
+        val events = FakeEvents(ctx.effects())
+        val request = GreetRequest(name = "   ")
+
+        ctx.contract("greet").expectError("ERR-001", request) { greet(it, events) }
+
+        ctx.effects().verify()
+    }
+
+    @TestFactory
+    fun spec(): Stream<DynamicNode> =
+        Runner()
+            .specs("spec")
+            .strict(true)
+            // Bindings: how the tests generated from the spec call the code.
+            .rule("BR-001") { row ->
+                mapOf("message" to greet(GreetRequest(row.getString("name"))).message)
+            }
+            // Requirement tests.
+            .test("FR-001", "greetAPersonByName", ::greetAPersonByName)
+            .test("FR-002", "aBlankNameIsRejected", ::aBlankNameIsRejected)
+            .tests()
+}

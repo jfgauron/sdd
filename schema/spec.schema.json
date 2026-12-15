@@ -1,0 +1,765 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "BusinessRule": {
+      "additionalProperties": false,
+      "description": "A rule expressed as a decision table of concrete examples.",
+      "properties": {
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "inputs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Inputs",
+          "type": "array"
+        },
+        "outputs": {
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Outputs",
+          "type": "array"
+        },
+        "decision_table": {
+          "description": "One row per example. Keys are inputs, outputs, or 'error'.",
+          "items": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "minItems": 1,
+          "title": "Decision Table",
+          "type": "array"
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "inputs",
+        "outputs",
+        "decision_table"
+      ],
+      "title": "BusinessRule",
+      "type": "object"
+    },
+    "Contract": {
+      "additionalProperties": false,
+      "description": "An interface: function, HTTP endpoint, event or CLI command.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "kind": {
+          "default": "function",
+          "enum": [
+            "function",
+            "http",
+            "event",
+            "cli"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where it lives, e.g. 'orders.service:place_order' or 'POST /orders'.",
+          "title": "Target"
+        },
+        "input": {
+          "additionalProperties": true,
+          "description": "JSON Schema, inline or {$ref: relative/path.json}.",
+          "title": "Input",
+          "type": "object"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema, inline or $ref.",
+          "title": "Output"
+        },
+        "raises": {
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Raises",
+          "type": "array"
+        }
+      },
+      "required": [
+        "description",
+        "input"
+      ],
+      "title": "Contract",
+      "type": "object"
+    },
+    "ErrorDef": {
+      "additionalProperties": false,
+      "description": "An entry in the error catalog.",
+      "properties": {
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "code": {
+          "pattern": "^[A-Z][A-Z0-9_]*$",
+          "title": "Code",
+          "type": "string"
+        },
+        "when": {
+          "description": "The condition that produces this error.",
+          "title": "When",
+          "type": "string"
+        },
+        "http_status": {
+          "anyOf": [
+            {
+              "maximum": 599,
+              "minimum": 100,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Http Status"
+        },
+        "retryable": {
+          "default": false,
+          "title": "Retryable",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "title",
+        "code",
+        "when"
+      ],
+      "title": "ErrorDef",
+      "type": "object"
+    },
+    "EventEffect": {
+      "additionalProperties": false,
+      "description": "An event that must be emitted `count` times.",
+      "properties": {
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "const": "any",
+              "type": "string"
+            }
+          ],
+          "default": 1,
+          "description": "How many times: a number (default 1), or 'any' for at least once.",
+          "title": "Count"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "EventEffect",
+      "type": "object"
+    },
+    "ExternalCall": {
+      "additionalProperties": false,
+      "description": "A call to a system outside this feature's boundary.",
+      "properties": {
+        "service": {
+          "title": "Service",
+          "type": "string"
+        },
+        "operation": {
+          "title": "Operation",
+          "type": "string"
+        },
+        "count": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "const": "any",
+              "type": "string"
+            }
+          ],
+          "default": 1,
+          "description": "How many times: a number (default 1), or 'any' for at least once.",
+          "title": "Count"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The condition, in words, e.g. 'per order line'. Not checked by tests.",
+          "title": "When"
+        }
+      },
+      "required": [
+        "service",
+        "operation"
+      ],
+      "title": "ExternalCall",
+      "type": "object"
+    },
+    "PerformanceBudget": {
+      "additionalProperties": false,
+      "properties": {
+        "p50_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P50 Ms"
+        },
+        "p95_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P95 Ms"
+        },
+        "p99_ms": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "P99 Ms"
+        },
+        "throughput_rps": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Throughput Rps"
+        }
+      },
+      "title": "PerformanceBudget",
+      "type": "object"
+    },
+    "Requirement": {
+      "additionalProperties": false,
+      "description": "A functional requirement: detailed expected behaviour.",
+      "properties": {
+        "title": {
+          "title": "Title",
+          "type": "string"
+        },
+        "description": {
+          "description": "Markdown.",
+          "title": "Description",
+          "type": "string"
+        },
+        "priority": {
+          "default": "must",
+          "enum": [
+            "must",
+            "should",
+            "could"
+          ],
+          "title": "Priority",
+          "type": "string"
+        },
+        "rationale": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Why this requirement exists. Markdown.",
+          "title": "Rationale"
+        },
+        "contract": {
+          "anyOf": [
+            {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The contract this requirement exercises.",
+          "title": "Contract"
+        },
+        "rules": {
+          "description": "Business rules this requirement applies.",
+          "items": {
+            "pattern": "^BR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Rules",
+          "type": "array"
+        },
+        "states": {
+          "description": "State machines this requirement moves through.",
+          "items": {
+            "pattern": "^[a-z][a-z0-9_]*$",
+            "type": "string"
+          },
+          "title": "States",
+          "type": "array"
+        },
+        "scenarios": {
+          "items": {
+            "$ref": "#/$defs/Scenario"
+          },
+          "minItems": 1,
+          "title": "Scenarios",
+          "type": "array"
+        },
+        "side_effects": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SideEffects"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Omit if unspecified; use {} to state there are none."
+        },
+        "errors": {
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "scenarios"
+      ],
+      "title": "Requirement",
+      "type": "object"
+    },
+    "Scenario": {
+      "additionalProperties": false,
+      "description": "A concrete example of a requirement, in Given/When/Then form.",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Name"
+        },
+        "given": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Given"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "When"
+        },
+        "then": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Then"
+        }
+      },
+      "required": [
+        "given",
+        "when",
+        "then"
+      ],
+      "title": "Scenario",
+      "type": "object"
+    },
+    "Security": {
+      "additionalProperties": false,
+      "properties": {
+        "authentication": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Authentication"
+        },
+        "authz": {
+          "additionalProperties": {
+            "items": {
+              "pattern": "^[a-z][a-z0-9_]*$",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "Role -> contracts it may invoke. Anything not listed is denied.",
+          "title": "Authz",
+          "type": "object"
+        },
+        "sensitive_fields": {
+          "description": "Fields that must never appear in logs, events or error messages.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Sensitive Fields",
+          "type": "array"
+        },
+        "denied_error": {
+          "anyOf": [
+            {
+              "pattern": "^ERR-\\d{3}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The catalog error raised when a role calls a contract it may not call.",
+          "title": "Denied Error"
+        },
+        "policies": {
+          "description": "Other security requirements.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Policies",
+          "type": "array"
+        }
+      },
+      "title": "Security",
+      "type": "object"
+    },
+    "SideEffects": {
+      "additionalProperties": false,
+      "description": "Observable effects beyond the return value. An empty object means: no side effects.",
+      "properties": {
+        "db": {
+          "additionalProperties": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          },
+          "description": "Table/collection -> expected change: a row delta such as +1, or a word such as 'updated'.",
+          "title": "Db",
+          "type": "object"
+        },
+        "events": {
+          "description": "Events that must be emitted: a name (exactly once), or {name, count} where count is a number or 'any' (at least once).",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "$ref": "#/$defs/EventEffect"
+              }
+            ]
+          },
+          "title": "Events",
+          "type": "array"
+        },
+        "external_calls": {
+          "items": {
+            "$ref": "#/$defs/ExternalCall"
+          },
+          "title": "External Calls",
+          "type": "array"
+        },
+        "cache_set": {
+          "description": "Cache keys written.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Cache Set",
+          "type": "array"
+        },
+        "cache_invalidated": {
+          "description": "Cache keys invalidated.",
+          "items": {
+            "type": "string"
+          },
+          "title": "Cache Invalidated",
+          "type": "array"
+        }
+      },
+      "title": "SideEffects",
+      "type": "object"
+    },
+    "StateMachine": {
+      "additionalProperties": false,
+      "description": "Allowed state transitions. Any transition not listed is forbidden.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "initial": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            }
+          ],
+          "title": "Initial"
+        },
+        "transitions": {
+          "additionalProperties": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "description": "State -> states it may move to. Terminal states map to [].",
+          "minProperties": 1,
+          "title": "Transitions",
+          "type": "object"
+        }
+      },
+      "required": [
+        "initial",
+        "transitions"
+      ],
+      "title": "StateMachine",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "A feature specification: the source of truth for docs and tests.",
+  "properties": {
+    "spec_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Spec Version",
+      "type": "integer"
+    },
+    "feature": {
+      "pattern": "^[a-z][a-z0-9-]*$",
+      "title": "Feature",
+      "type": "string"
+    },
+    "title": {
+      "title": "Title",
+      "type": "string"
+    },
+    "summary": {
+      "description": "Markdown.",
+      "title": "Summary",
+      "type": "string"
+    },
+    "owner": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Owner"
+    },
+    "status": {
+      "default": "draft",
+      "enum": [
+        "draft",
+        "review",
+        "approved",
+        "deprecated"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "requirements": {
+      "patternProperties": {
+        "^FR-\\d{3}$": {
+          "$ref": "#/$defs/Requirement"
+        }
+      },
+      "title": "Requirements",
+      "type": "object"
+    },
+    "contracts": {
+      "patternProperties": {
+        "^[a-z][a-z0-9_]*$": {
+          "$ref": "#/$defs/Contract"
+        }
+      },
+      "title": "Contracts",
+      "type": "object"
+    },
+    "rules": {
+      "patternProperties": {
+        "^BR-\\d{3}$": {
+          "$ref": "#/$defs/BusinessRule"
+        }
+      },
+      "title": "Rules",
+      "type": "object"
+    },
+    "states": {
+      "patternProperties": {
+        "^[a-z][a-z0-9_]*$": {
+          "$ref": "#/$defs/StateMachine"
+        }
+      },
+      "title": "States",
+      "type": "object"
+    },
+    "errors": {
+      "patternProperties": {
+        "^ERR-\\d{3}$": {
+          "$ref": "#/$defs/ErrorDef"
+        }
+      },
+      "title": "Errors",
+      "type": "object"
+    },
+    "security": {
+      "$ref": "#/$defs/Security"
+    },
+    "performance": {
+      "description": "Contract name -> budget.",
+      "patternProperties": {
+        "^[a-z][a-z0-9_]*$": {
+          "$ref": "#/$defs/PerformanceBudget"
+        }
+      },
+      "title": "Performance",
+      "type": "object"
+    }
+  },
+  "required": [
+    "feature",
+    "title",
+    "summary"
+  ],
+  "title": "Spec",
+  "type": "object"
+}

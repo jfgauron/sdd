@@ -1,0 +1,28 @@
+// Spec tests: generated from spec/ by sdd, plus the requirement tests below.
+// `npm test` runs them. Rules for writing them: `sdd guide`.
+import assert from "node:assert/strict";
+
+import { type Effects, Runner } from "sdd";
+
+import { type Events, type GreetRequest, greet } from "../src/greeting.ts";
+
+/** Test double that reports to the sdd effects recorder. */
+const fakeEvents = (effects: Effects): Events => ({ publish: (name) => effects.event(name) });
+
+await new Runner({ specs: ["spec"], strict: true })
+  // Bindings: how the tests generated from the spec call the code.
+  .rule("BR-001", ({ name }) => ({ message: greet({ name }).message }))
+  // Requirement tests.
+  .test("FR-001", "greet a person by name", (ctx) => {
+    const events = fakeEvents(ctx.effects);
+    const request: GreetRequest = { name: "Ada" };
+    const greeting = ctx.contract("greet").call(request, (r) => greet(r, events));
+    assert.equal(greeting.message, "Hello, Ada!");
+    ctx.effects.verify();
+  })
+  .test("FR-002", "a blank name is rejected", (ctx) => {
+    const events = fakeEvents(ctx.effects);
+    ctx.contract("greet").expectError("ERR-001", { name: "   " }, (r) => greet(r, events));
+    ctx.effects.verify();
+  })
+  .run();

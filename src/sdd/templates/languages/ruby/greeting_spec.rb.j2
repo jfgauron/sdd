@@ -1,0 +1,29 @@
+# frozen_string_literal: true
+
+# Requirement tests: each one is tagged with the spec item it verifies.
+
+# Test double that reports to the sdd effects recorder.
+class FakeEvents
+  def initialize(effects)
+    @effects = effects
+  end
+
+  def publish(name)
+    @effects.event(name)
+  end
+end
+
+RSpec.describe {{ pascal }}::Greeting do
+  let(:events) { FakeEvents.new(sdd_effects) }
+  let(:greet) { sdd_contract("greet") { |input| described_class.greet(input[:name], events: events) } }
+
+  it "greets a person by name", spec: "FR-001" do
+    expect(greet.call(name: "Ada")).to eq(message: "Hello, Ada!")
+    sdd_effects.verify
+  end
+
+  it "rejects a blank name", spec: "FR-002" do
+    greet.expect_error("ERR-001", name: "   ")
+    sdd_effects.verify
+  end
+end

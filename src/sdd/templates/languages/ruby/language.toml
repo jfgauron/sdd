@@ -1,0 +1,39 @@
+# How `sdd init --language ruby` builds a project, and how the project is tested.
+# The format is documented in src/sdd/languages.py.
+title = "Ruby"
+rank = 12
+detect = ["Gemfile"]
+runtime = "ruby"
+
+[toolchain]
+command = "bundle"
+env = { GEM_HOME = "/usr/local/bundle", BUNDLE_SILENCE_ROOT_WARNING = "1" }
+path = ["/usr/local/bundle/bin", "/usr/local/ruby/bin"]
+
+[devcontainer]
+post_create = "bundle install"
+extensions = ["Shopify.ruby-lsp"]
+
+[commands]
+test = "bundle exec rspec"
+check = ["bundle exec rubocop"]
+runtime_test = "bundle install --quiet && bundle exec rubocop && bundle exec rspec"
+# Gems shared between test runs ({cache} is a per-language cache directory).
+env = { BUNDLE_PATH = "{cache}/bundle" }
+
+[example]
+source = "lib/{package}/greeting.rb"
+target = "{pascal}::Greeting.greet"
+
+[files]
+"Gemfile" = "Gemfile.j2"
+".rspec" = "rspec.j2"
+".rubocop.yml" = "rubocop.yml.j2"
+"README.md" = "README.md.j2"
+"AGENTS.md" = "AGENTS.md.j2"
+".gitignore" = "gitignore.j2"
+"spec/greeting.spec.yaml" = "../greeting.spec.yaml.j2"
+"lib/{package}.rb" = "package.rb.j2"
+"lib/{package}/greeting.rb" = "greeting.rb.j2"
+"spec/spec_helper.rb" = "spec_helper.rb.j2"
+"spec/greeting_spec.rb" = "greeting_spec.rb.j2"

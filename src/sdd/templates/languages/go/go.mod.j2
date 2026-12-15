@@ -1,0 +1,14 @@
+module {{ kebab }}
+
+go 1.22
+
+require sdd.local/sdd v0.0.0
+
+require (
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3 // indirect
+	golang.org/x/text v0.14.0 // indirect
+)
+
+// sdd is vendored in {{ vendor_dir }} (refresh it with `sdd vendor`): its Go runtime
+// is used from there, never fetched.
+replace sdd.local/sdd => ./{{ vendor_dir }}/src/sdd/runtimes/go

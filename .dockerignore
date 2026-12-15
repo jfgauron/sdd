@@ -1,0 +1,20 @@
+# The image (Dockerfile) needs only the package. Keep in step with SOURCES in
+# scripts/sdd-image.sh, which decides when the image must be rebuilt.
+*
+!pyproject.toml
+!README.md
+!src
+**/__pycache__
+src/sdd/runtimes/*/target
+src/sdd/runtimes/*/node_modules
+src/sdd/runtimes/*/bin
+src/sdd/runtimes/*/obj
+src/sdd/runtimes/*/build
+src/sdd/runtimes/*/vendor
+src/sdd/runtimes/*/tests/bin
+src/sdd/runtimes/*/tests/obj
+src/sdd/runtimes/**/Cargo.lock
+src/sdd/runtimes/**/package-lock.json
+src/sdd/runtimes/**/composer.lock
+src/sdd/runtimes/**/Gemfile.lock
+src/sdd/runtimes/**/go.sum
