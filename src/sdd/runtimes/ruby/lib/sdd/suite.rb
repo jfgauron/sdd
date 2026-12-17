@@ -4,8 +4,8 @@ module Sdd
   # The test-framework-independent part of a run: the examples generated from the specs,
   # binding and reference checks, and spec coverage. Sdd::RSpec turns it into examples.
   class Suite
-    # One generated example. `body` raises Sdd::Failure on a violation; `skip_reason`
-    # returns why it cannot run (no binding), or nil.
+    # One generated example. `body` gets the Context and the Talk of the example, and raises
+    # Sdd::Failure on a violation; `skip_reason` returns why it cannot run (no binding), or nil.
     Case = Struct.new(:feature, :name, :covers, :body, :skip_reason, keyword_init: true) do
       def full_name
         "#{feature}::#{name}"
@@ -29,13 +29,6 @@ module Sdd
     def self.missing_binding(kind, name)
       call = kind == :state_machine ? "(#{name.inspect}, ...)" : "(#{name.inspect}) { ... }"
       "no binding: register one with Sdd.#{kind}#{call}"
-    end
-
-    def self.hint(key)
-      _, kind, name = key
-      return "no example tagged spec: #{name.inspect}" if kind == "requirement"
-
-      missing_binding(COVERAGE_KIND.key(kind), name)
     end
 
     # The binding registered for item `name` of spec `spec_i`, or nil.
@@ -72,78 +65,20 @@ module Sdd
       [keys, requirements, resolved.last&.first, problems]
     end
 
-    # "FR-001" -> [id, side_effects] for Effects#verify.
-    def requirement_resolver
-      lambda do |ref|
-        spec_i, id = @index.resolve_in(ref, "requirements")
-        [id, @index.spec(spec_i)["requirements"][id]["side_effects"]]
-      rescue KeyError => e
-        raise Failure, e.message
-      end
-    end
-
-    # A contract guard for `name` ("greet" or "feature:greet"), preferring spec `prefer`.
-    def contract(name, prefer = nil, implementation = nil)
-      spec_i, id = @index.resolve_in(name, "contracts", prefer)
-      ContractGuard.new(@index.spec(spec_i), id, implementation)
-    rescue KeyError => e
-      raise Failure, e.message
-    end
-
     # Every generated example, grouped by feature (in spec order).
     def cases
       @index.specs.each_index.flat_map { |spec_i| CaseBuilder.new(self, spec_i).cases }
     end
 
-    # Coverage from example results: `results` is [[coverage keys, status, skip reason]],
-    # status :passed | :failed | :skipped. Returns [[key, label, status, detail]].
+    # Coverage from example results: `results` is a list of Coverage::Result. Returns [[key, label, status, detail]].
     def coverage(results)
-      @index.coverage_keys.map do |key|
-        status, detail = Coverage.status(key, results.select { |keys, _, _| keys.include?(key) })
-        [key, @index.label(key), status, detail]
-      end
+      Coverage.lines(@index, results)
     end
 
     # The coverage report printed after the run.
     def report(coverage, strict_failed:, not_enforced:)
       lines = @index.specs.flat_map { |spec| Coverage.feature_lines(spec["feature"], coverage) }
       ["", REPORT_TITLE, *lines, Coverage.strict_note(strict_failed, not_enforced)].compact.join("\n")
-    end
-
-    # Coverage statuses and the report lines (behind Suite#coverage and Suite#report).
-    module Coverage
-      module_function
-
-      # [status, detail] of a coverage key from the results of the examples covering it.
-      def status(key, results)
-        statuses = results.map { |_, status, _| status }
-        failed = statuses.count(:failed)
-        if failed.positive? then ["failed", "#{failed} failing test(s)"]
-        elsif statuses.include?(:passed) then ["passed", "#{statuses.size} test(s)"]
-        elsif !results.empty? then ["skipped", skip_reason(results)]
-        else ["missing", Suite.hint(key)]
-        end
-      end
-
-      def skip_reason(results)
-        results.map { |_, _, reason| reason }.compact.first || "all tests skipped"
-      end
-
-      # The report lines of one feature.
-      def feature_lines(feature, coverage)
-        mine = coverage.select { |key, _, _, _| key[0] == feature }
-        uncovered = mine.reject { |_, _, status, _| status == "passed" }
-        ["#{feature}: #{mine.size - uncovered.size}/#{mine.size} spec items covered"] +
-          uncovered.map do |_, label, status, detail|
-            format("  %<status>-8s %<label>s  (%<detail>s)", status: status, label: label, detail: detail)
-          end
-      end
-
-      def strict_note(strict_failed, not_enforced)
-        if strict_failed then "strict: some spec items are not covered by a passing test"
-        elsif not_enforced then "strict not enforced: examples were filtered"
-        end
-      end
     end
 
     private
@@ -186,7 +121,7 @@ module Sdd
       feature = @spec["feature"]
       Suite::Case.new(
         feature: feature, name: name, covers: [[feature, Suite::COVERAGE_KIND[kind], item]],
-        body: -> { body.call(@suite.binding(kind, @spec_i, item)) },
+        body: ->(context, talk) { body.call(@suite.binding(kind, @spec_i, item), context, talk) },
         skip_reason: -> { @suite.binding(kind, @spec_i, item) ? nil : Suite.missing_binding(kind, item) }
       )
     end
@@ -224,12 +159,10 @@ module Sdd
     end
 
     def authorization_cases
-      return [] unless Index.authz?(@spec)
-
-      Index.section(@spec, "contracts").keys.flat_map do |contract|
+      Index.role_contracts(@spec).flat_map do |contract|
         @spec["security"]["authz"].keys.map do |role|
-          make_case(:authorization, contract, "#{contract}[as-#{role}]") do |binding|
-            Checks.check_authorization(@spec, contract, role, binding)
+          make_case(:authorization, contract, "#{contract}[as-#{role}]") do |binding, context, talk|
+            Checks::AuthorizationCheck.new(@spec, contract, role, talk).run(binding, context)
           end
         end
       end

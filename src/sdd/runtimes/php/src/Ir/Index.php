@@ -4,12 +4,13 @@ declare(strict_types=1);
 
 namespace Sdd\Ir;
 
+use Sdd\Cli;
 use Sdd\ConfigurationError;
 
 /** The loaded specs, with ID lookup across them. */
 final class Index
 {
-    public const IR_VERSION = 2;
+    public const IR_VERSION = 4;
     private const ID_SECTIONS = ['requirements', 'contracts', 'rules', 'states', 'errors'];
 
     /** @param list<Spec> $specs */
@@ -43,33 +44,19 @@ final class Index
         return new self($specs);
     }
 
-    /** Run `sdd export <paths>` in `$root` (env SDD_BIN overrides the executable). */
-    public static function export(array $paths, string $root): self
+    /** Run `sdd export` on the project's specs. */
+    public static function export(Cli $cli): self
     {
-        $bin = getenv('SDD_BIN') ?: 'sdd';
-        $command = array_merge([$bin, 'export'], array_values($paths));
-        $hint = "Install the sdd CLI (pip install ./third_party/sdd) or set SDD_BIN.";
-        $process = @proc_open($command, [1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $root);
-        if (!is_resource($process)) {
-            throw new ConfigurationError("cannot run `{$bin} export`. {$hint}");
-        }
-        $stdout = stream_get_contents($pipes[1]);
-        $stderr = stream_get_contents($pipes[2]);
-        fclose($pipes[1]);
-        fclose($pipes[2]);
-        $status = proc_close($process);
+        [$status, $stdout, $stderr] = $cli->run('export');
+        $bin = Cli::bin();
         if ($status === 127) {
-            throw new ConfigurationError("cannot run `{$bin} export`: command not found. {$hint}");
+            throw new ConfigurationError("cannot run `{$bin} export`: command not found. "
+                . 'Install the sdd CLI (pip install ./third_party/sdd) or set SDD_BIN.');
         }
         if ($status !== 0) {
-            throw new ConfigurationError(sprintf(
-                "`%s export %s` failed:\n%s",
-                $bin,
-                implode(' ', $paths),
-                trim((string) $stderr),
-            ));
+            throw new ConfigurationError("`{$bin} export` failed:\n" . trim($stderr));
         }
-        return self::fromJson((string) $stdout);
+        return self::fromJson($stdout);
     }
 
     public function spec(int $i): Spec

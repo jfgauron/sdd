@@ -2,10 +2,10 @@
 //! specs; this side only reads what it needs.
 
 use indexmap::IndexMap;
-use serde::Deserialize;
+use serde::{de::IgnoredAny, Deserialize};
 use serde_json::{Map, Value};
 
-pub const IR_VERSION: u32 = 2;
+pub const IR_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Ir {
@@ -43,42 +43,25 @@ pub struct Spec {
 pub struct Requirement {
     pub title: String,
     #[serde(default)]
-    pub side_effects: Option<SideEffects>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct SideEffects {
+    pub contract: Option<String>,
+    /// Only whether the spec declares them: `sdd test` compares them.
     #[serde(default)]
-    pub db: IndexMap<String, Value>,
-    #[serde(default)]
-    pub events: Vec<EventEffect>,
-    #[serde(default)]
-    pub external_calls: Vec<ExternalCall>,
-    #[serde(default)]
-    pub cache_set: Vec<String>,
-    #[serde(default)]
-    pub cache_invalidated: Vec<String>,
-}
-
-/// How many times an event or call must happen: `Some(n)` exactly, `None` at least once
-/// (the spec's `any`).
-pub type Count = Option<u64>;
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct EventEffect {
-    pub name: String,
-    pub count: Count,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ExternalCall {
-    pub service: String,
-    pub operation: String,
-    pub count: Count,
+    pub side_effects: Option<IgnoredAny>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Contract {
+    #[serde(default)]
+    pub kind: String,
+    /// How a test uses it: `call` (a function), `exchange` or `deliver` (an interface).
+    #[serde(default)]
+    pub mode: String,
+    /// The results of an interface that tests must see.
+    #[serde(default)]
+    pub outcomes: Vec<String>,
+    /// Whether the authorization matrix applies to it.
+    #[serde(default)]
+    pub roles: bool,
     pub input: Value,
     #[serde(default)]
     pub output: Option<Value>,

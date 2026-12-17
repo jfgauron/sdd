@@ -50,28 +50,18 @@
       "title": "BusinessRule",
       "type": "object"
     },
-    "Contract": {
+    "CliContract": {
       "additionalProperties": false,
-      "description": "An interface: function, HTTP endpoint, event or CLI command.",
+      "description": "A command that a person or a script runs in a terminal.",
       "properties": {
         "description": {
           "title": "Description",
           "type": "string"
         },
-        "kind": {
-          "default": "function",
-          "enum": [
-            "function",
-            "http",
-            "event",
-            "cli"
-          ],
-          "title": "Kind",
-          "type": "string"
-        },
-        "target": {
+        "error_code": {
           "anyOf": [
             {
+              "pattern": "^(/[^/]*)+$",
               "type": "string"
             },
             {
@@ -79,16 +69,48 @@
             }
           ],
           "default": null,
-          "description": "Where it lives, e.g. 'orders.service:place_order' or 'POST /orders'.",
-          "title": "Target"
+          "description": "Where an answer holds the `code` of the catalog error, as a JSON pointer into the answer, e.g. /body/code. Tests then tell the errors of one outcome apart.",
+          "title": "Error Code"
         },
-        "input": {
-          "additionalProperties": true,
-          "description": "JSON Schema, inline or {$ref: relative/path.json}.",
-          "title": "Input",
+        "kind": {
+          "const": "cli",
+          "title": "Kind",
+          "type": "string"
+        },
+        "command": {
+          "description": "The program and its fixed words, e.g. 'shelly init'.",
+          "minLength": 1,
+          "title": "Command",
+          "type": "string"
+        },
+        "arguments": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Positional arguments, in order. Name -> JSON Schema of the value, plus `required: true` when the user must give it. An array takes several words.",
+          "title": "Arguments",
           "type": "object"
         },
-        "output": {
+        "options": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Options, e.g. '--name'. Name -> JSON Schema of the value, plus `required: true` when the user must give it. A boolean is a flag without a value; an array is an option given several times.",
+          "title": "Options",
+          "type": "object"
+        },
+        "environment": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Environment variables it reads. Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Environment",
+          "type": "object"
+        },
+        "stdin": {
           "anyOf": [
             {
               "additionalProperties": true,
@@ -99,23 +121,92 @@
             }
           ],
           "default": null,
-          "description": "JSON Schema, inline or $ref.",
-          "title": "Output"
+          "description": "JSON Schema of the text it reads from standard input: piped (`stdin` in a test), or typed by a person in a terminal (`typed`).",
+          "title": "Stdin"
         },
-        "raises": {
-          "items": {
-            "pattern": "^ERR-\\d{3}$",
-            "type": "string"
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CliOutcome"
           },
-          "title": "Raises",
-          "type": "array"
+          "description": "Exit code -> what the command gives with it.",
+          "minProperties": 1,
+          "title": "Outcomes",
+          "type": "object"
         }
       },
       "required": [
         "description",
-        "input"
+        "kind",
+        "command",
+        "outcomes"
       ],
-      "title": "Contract",
+      "title": "CliContract",
+      "type": "object"
+    },
+    "CliOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "errors": {
+          "description": "The catalog errors that end in this outcome.",
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "invalid_input": {
+          "default": false,
+          "description": "This outcome answers input that the contract does not allow.",
+          "title": "Invalid Input",
+          "type": "boolean"
+        },
+        "stdout": {
+          "anyOf": [
+            {
+              "enum": [
+                "empty",
+                "any"
+              ],
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/TextRule"
+            }
+          ],
+          "default": "any",
+          "title": "Stdout"
+        },
+        "stderr": {
+          "anyOf": [
+            {
+              "enum": [
+                "empty",
+                "any"
+              ],
+              "type": "string"
+            },
+            {
+              "$ref": "#/$defs/TextRule"
+            }
+          ],
+          "default": "any",
+          "title": "Stderr"
+        }
+      },
+      "title": "CliOutcome",
       "type": "object"
     },
     "ErrorDef": {
@@ -162,6 +253,74 @@
         "when"
       ],
       "title": "ErrorDef",
+      "type": "object"
+    },
+    "EventContract": {
+      "additionalProperties": false,
+      "description": "A message on a broker, a queue or a webhook.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "kind": {
+          "const": "event",
+          "title": "Kind",
+          "type": "string"
+        },
+        "channel": {
+          "description": "The topic, queue or event name.",
+          "minLength": 1,
+          "title": "Channel",
+          "type": "string"
+        },
+        "direction": {
+          "description": "published: the feature sends it. consumed: the feature receives it.",
+          "enum": [
+            "published",
+            "consumed"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "headers": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Headers",
+          "type": "object"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "description": "JSON Schema of the message.",
+          "title": "Payload",
+          "type": "object"
+        },
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Outcome"
+          },
+          "description": "When the feature reads it: accepted, and rejected with its errors.",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected"
+            ]
+          },
+          "title": "Outcomes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "channel",
+        "direction",
+        "payload"
+      ],
+      "title": "EventContract",
       "type": "object"
     },
     "EventEffect": {
@@ -240,6 +399,661 @@
         "operation"
       ],
       "title": "ExternalCall",
+      "type": "object"
+    },
+    "FileContract": {
+      "additionalProperties": false,
+      "description": "A file that a person or another program reads or writes.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "kind": {
+          "const": "file",
+          "title": "Kind",
+          "type": "string"
+        },
+        "path": {
+          "description": "Relative to the project, or from '~/' or '/', e.g. 'reports/{date}.csv'.",
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "parameters": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "The {names} in the path -> JSON Schema.",
+          "title": "Parameters",
+          "type": "object"
+        },
+        "direction": {
+          "description": "written: the feature writes it. read: the feature reads it.",
+          "enum": [
+            "written",
+            "read"
+          ],
+          "title": "Direction",
+          "type": "string"
+        },
+        "format": {
+          "enum": [
+            "json",
+            "jsonl",
+            "yaml",
+            "toml",
+            "csv",
+            "text"
+          ],
+          "title": "Format",
+          "type": "string"
+        },
+        "content": {
+          "additionalProperties": true,
+          "description": "JSON Schema of the content: a list of objects for csv (every value is text), a list for jsonl, a string for text.",
+          "title": "Content",
+          "type": "object"
+        },
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Outcome"
+          },
+          "description": "When the feature reads it: accepted, and rejected with its errors.",
+          "propertyNames": {
+            "enum": [
+              "accepted",
+              "rejected"
+            ]
+          },
+          "title": "Outcomes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "path",
+        "direction",
+        "format",
+        "content"
+      ],
+      "title": "FileContract",
+      "type": "object"
+    },
+    "FileEffects": {
+      "additionalProperties": false,
+      "description": "Files that change. Each entry must match a file, and each file must match an entry.\n\nPaths are relative to the directory of the project, or start with `~/` for the home\ndirectory. `*` is a part of a name, and so is a placeholder such as `{day}`; `**` is\nanything, also in directories below.",
+      "properties": {
+        "created": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Created",
+          "type": "array"
+        },
+        "changed": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Changed",
+          "type": "array"
+        },
+        "deleted": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Deleted",
+          "type": "array"
+        }
+      },
+      "title": "FileEffects",
+      "type": "object"
+    },
+    "FunctionContract": {
+      "additionalProperties": false,
+      "description": "A function that other code calls: the public API of a library, or an internal part.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "kind": {
+          "const": "function",
+          "title": "Kind",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where it lives, e.g. 'orders.service:place_order'.",
+          "title": "Target"
+        },
+        "input": {
+          "additionalProperties": true,
+          "description": "JSON Schema, inline or {$ref: relative/path.json}.",
+          "title": "Input",
+          "type": "object"
+        },
+        "output": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema, inline or $ref.",
+          "title": "Output"
+        },
+        "raises": {
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Raises",
+          "type": "array"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "input"
+      ],
+      "title": "FunctionContract",
+      "type": "object"
+    },
+    "GraphqlContract": {
+      "additionalProperties": false,
+      "description": "A query or a mutation that another program sends to a GraphQL server.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "pattern": "^(/[^/]*)+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": "/errors/0/extensions/code",
+          "description": "Where an answer holds the `code` of the catalog error, as a JSON pointer.",
+          "title": "Error Code"
+        },
+        "kind": {
+          "const": "graphql",
+          "title": "Kind",
+          "type": "string"
+        },
+        "endpoint": {
+          "default": "/graphql",
+          "description": "The path of the GraphQL server.",
+          "pattern": "^/\\S*$",
+          "title": "Endpoint",
+          "type": "string"
+        },
+        "document": {
+          "description": "The GraphQL document, with one query or mutation. The server checks it.",
+          "title": "Document",
+          "type": "string"
+        },
+        "variables": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Variables",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Headers",
+          "type": "object"
+        },
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GraphqlOutcome"
+          },
+          "description": "data: no errors. partial: data and errors. error: errors without data.",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "data",
+              "partial",
+              "error"
+            ]
+          },
+          "title": "Outcomes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "document",
+        "outcomes"
+      ],
+      "title": "GraphqlContract",
+      "type": "object"
+    },
+    "GraphqlOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "errors": {
+          "description": "The catalog errors that end in this outcome.",
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "invalid_input": {
+          "default": false,
+          "description": "This outcome answers input that the contract does not allow.",
+          "title": "Invalid Input",
+          "type": "boolean"
+        },
+        "data": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema of `data`.",
+          "title": "Data"
+        }
+      },
+      "title": "GraphqlOutcome",
+      "type": "object"
+    },
+    "GrpcContract": {
+      "additionalProperties": false,
+      "description": "A method that another program calls on a gRPC server.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "pattern": "^(/[^/]*)+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where an answer holds the `code` of the catalog error, as a JSON pointer into the answer, e.g. /body/code. Tests then tell the errors of one outcome apart.",
+          "title": "Error Code"
+        },
+        "kind": {
+          "const": "grpc",
+          "title": "Kind",
+          "type": "string"
+        },
+        "proto": {
+          "description": "The .proto file, relative to the spec file.",
+          "pattern": "\\.proto$",
+          "title": "Proto",
+          "type": "string"
+        },
+        "proto_root": {
+          "default": "",
+          "description": "The directory that imports in the .proto file start from, relative to the spec file. Default: the directory of the .proto file.",
+          "title": "Proto Root",
+          "type": "string"
+        },
+        "method": {
+          "description": "Service and method, e.g. 'orders.v1.Orders/PlaceOrder'.",
+          "pattern": "^[A-Za-z_][\\w.]*/[A-Za-z_]\\w*$",
+          "title": "Method",
+          "type": "string"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema of the request message (of each one, for a stream), for what the .proto file cannot say. In protobuf's JSON form.",
+          "title": "Request"
+        },
+        "metadata": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Metadata",
+          "type": "object"
+        },
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/GrpcOutcome"
+          },
+          "description": "Status -> what the call gives.",
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "OK",
+              "CANCELLED",
+              "UNKNOWN",
+              "INVALID_ARGUMENT",
+              "DEADLINE_EXCEEDED",
+              "NOT_FOUND",
+              "ALREADY_EXISTS",
+              "PERMISSION_DENIED",
+              "RESOURCE_EXHAUSTED",
+              "FAILED_PRECONDITION",
+              "ABORTED",
+              "OUT_OF_RANGE",
+              "UNIMPLEMENTED",
+              "INTERNAL",
+              "UNAVAILABLE",
+              "DATA_LOSS",
+              "UNAUTHENTICATED"
+            ]
+          },
+          "title": "Outcomes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "proto",
+        "method",
+        "outcomes"
+      ],
+      "title": "GrpcContract",
+      "type": "object"
+    },
+    "GrpcOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "errors": {
+          "description": "The catalog errors that end in this outcome.",
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "invalid_input": {
+          "default": false,
+          "description": "This outcome answers input that the contract does not allow.",
+          "title": "Invalid Input",
+          "type": "boolean"
+        },
+        "response": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema of the response message (of each one, for a stream), in protobuf's JSON form with the field names of the .proto file.",
+          "title": "Response"
+        }
+      },
+      "title": "GrpcOutcome",
+      "type": "object"
+    },
+    "HttpContract": {
+      "additionalProperties": false,
+      "description": "A request that another program or a browser sends over HTTP.",
+      "properties": {
+        "description": {
+          "title": "Description",
+          "type": "string"
+        },
+        "error_code": {
+          "anyOf": [
+            {
+              "pattern": "^(/[^/]*)+$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Where an answer holds the `code` of the catalog error, as a JSON pointer into the answer, e.g. /body/code. Tests then tell the errors of one outcome apart.",
+          "title": "Error Code"
+        },
+        "kind": {
+          "const": "http",
+          "title": "Kind",
+          "type": "string"
+        },
+        "endpoint": {
+          "description": "Method and path, e.g. 'POST /orders/{order_id}/items'.",
+          "pattern": "^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS) /\\S*$",
+          "title": "Endpoint",
+          "type": "string"
+        },
+        "path": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "The {names} in the path -> JSON Schema.",
+          "title": "Path",
+          "type": "object"
+        },
+        "query": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Query",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Headers",
+          "type": "object"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema of the request's body.",
+          "title": "Body"
+        },
+        "content_type": {
+          "default": "application/json",
+          "description": "How the body is sent: application/json, application/x-www-form-urlencoded, or another type for a text body.",
+          "title": "Content Type",
+          "type": "string"
+        },
+        "outcomes": {
+          "additionalProperties": {
+            "$ref": "#/$defs/HttpOutcome"
+          },
+          "description": "Status -> what the response holds.",
+          "minProperties": 1,
+          "title": "Outcomes",
+          "type": "object"
+        }
+      },
+      "required": [
+        "description",
+        "kind",
+        "endpoint",
+        "outcomes"
+      ],
+      "title": "HttpContract",
+      "type": "object"
+    },
+    "HttpOutcome": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "errors": {
+          "description": "The catalog errors that end in this outcome.",
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "invalid_input": {
+          "default": false,
+          "description": "This outcome answers input that the contract does not allow.",
+          "title": "Invalid Input",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "description": "Name -> JSON Schema of the value, plus `required: true` when the user must give it.",
+          "title": "Headers",
+          "type": "object"
+        },
+        "body": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "JSON Schema of the body: the JSON value, or a string for text.",
+          "title": "Body"
+        }
+      },
+      "title": "HttpOutcome",
+      "type": "object"
+    },
+    "Outcome": {
+      "additionalProperties": false,
+      "description": "What becomes of a message or a file that the feature reads.",
+      "properties": {
+        "description": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Description"
+        },
+        "errors": {
+          "description": "The catalog errors that end in this outcome.",
+          "items": {
+            "pattern": "^ERR-\\d{3}$",
+            "type": "string"
+          },
+          "title": "Errors",
+          "type": "array"
+        },
+        "invalid_input": {
+          "default": false,
+          "description": "This outcome answers input that the contract does not allow.",
+          "title": "Invalid Input",
+          "type": "boolean"
+        }
+      },
+      "title": "Outcome",
       "type": "object"
     },
     "PerformanceBudget": {
@@ -578,6 +1392,9 @@
           "title": "External Calls",
           "type": "array"
         },
+        "files": {
+          "$ref": "#/$defs/FileEffects"
+        },
         "cache_set": {
           "description": "Cache keys written.",
           "items": {
@@ -648,6 +1465,74 @@
       ],
       "title": "StateMachine",
       "type": "object"
+    },
+    "TextRule": {
+      "additionalProperties": false,
+      "description": "What a text output must be. Every given field must hold.",
+      "properties": {
+        "equals": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The exact text.",
+          "title": "Equals"
+        },
+        "contains": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Texts that it must contain.",
+          "title": "Contains"
+        },
+        "pattern": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "A regular expression found in it (^ and $ match at each line).",
+          "title": "Pattern"
+        },
+        "is_json": {
+          "anyOf": [
+            {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "It is one JSON document, with this JSON Schema.",
+          "title": "Is Json"
+        }
+      },
+      "title": "TextRule",
+      "type": "object"
     }
   },
   "additionalProperties": false,
@@ -708,7 +1593,41 @@
     "contracts": {
       "patternProperties": {
         "^[a-z][a-z0-9_]*$": {
-          "$ref": "#/$defs/Contract"
+          "discriminator": {
+            "mapping": {
+              "cli": "#/$defs/CliContract",
+              "event": "#/$defs/EventContract",
+              "file": "#/$defs/FileContract",
+              "function": "#/$defs/FunctionContract",
+              "graphql": "#/$defs/GraphqlContract",
+              "grpc": "#/$defs/GrpcContract",
+              "http": "#/$defs/HttpContract"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/FunctionContract"
+            },
+            {
+              "$ref": "#/$defs/CliContract"
+            },
+            {
+              "$ref": "#/$defs/HttpContract"
+            },
+            {
+              "$ref": "#/$defs/GraphqlContract"
+            },
+            {
+              "$ref": "#/$defs/GrpcContract"
+            },
+            {
+              "$ref": "#/$defs/EventContract"
+            },
+            {
+              "$ref": "#/$defs/FileContract"
+            }
+          ]
         }
       },
       "title": "Contracts",

@@ -1,0 +1,10 @@
+<Project>
+  <!-- `dotnet test` starts the process of the tests with observed-dotnet, so that sdd sees it.
+       Import this in the project of the tests. -->
+  <Target Name="SddObserve" BeforeTargets="VSTest" Condition="'$(OS)' != 'Windows_NT'">
+    <PropertyGroup>
+      <VSTestCLIRunSettings Condition="'$(VSTestCLIRunSettings)' != ''">$(VSTestCLIRunSettings);</VSTestCLIRunSettings>
+      <VSTestCLIRunSettings>$(VSTestCLIRunSettings)RunConfiguration.DotNetHostPath=$(MSBuildThisFileDirectory)observed-dotnet</VSTestCLIRunSettings>
+    </PropertyGroup>
+  </Target>
+</Project>

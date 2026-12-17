@@ -1,0 +1,52 @@
+spec_version: 1
+feature: shop-rpc
+title: Orders for other services
+owner: shop-team
+status: draft
+summary: Other services of the company read the shop's orders with gRPC.
+
+errors:
+  ERR-001: { title: Order not found, code: ORDER_NOT_FOUND, when: No order has the given ID. }
+
+contracts:
+  get_order:
+    kind: grpc
+    description: One order, for other services.
+    proto: shop.proto
+    method: shop.v1.Orders/GetOrder
+    request: { type: object, required: [order_id] }
+    error_code: /metadata/error-code
+    outcomes:
+      OK:
+        response: { type: object, required: [order_id, customer, status] }
+      NOT_FOUND: { errors: [ERR-001] }
+
+  watch_orders:
+    kind: grpc
+    description: Every order of a customer, as a stream.
+    proto: shop.proto
+    method: shop.v1.Orders/WatchOrders
+    outcomes:
+      OK:
+        response: { type: object, required: [order_id] }
+
+requirements:
+  FR-001:
+    title: Get an order from another service
+    contract: get_order
+    description: Another service reads an order.
+    scenarios:
+      - given: a pending order
+        when: a service asks for it, then for the order "nope"
+        then: it gets the order, then the status NOT_FOUND
+    side_effects: {}
+    errors: [ERR-001]
+  FR-002:
+    title: Watch the orders of a customer
+    contract: watch_orders
+    description: A service gets every order of a customer.
+    scenarios:
+      - given: two orders of ana and one of bob
+        when: a service watches the orders of ana
+        then: it gets two orders
+    side_effects: {}

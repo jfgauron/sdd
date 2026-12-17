@@ -17,7 +17,7 @@ extensions = ["ms-vscode.cpptools", "ms-vscode.cmake-tools", "xaver.clang-format
 # --fresh reconfigures from scratch (a copied or moved project keeps working).
 test = "cmake -S . -B build -G Ninja --fresh --log-level=WARNING && cmake --build build && ./build/spec_tests"
 check = ["clang-format --dry-run --Werror src/*.c src/*.h tests/*.cpp"]
-runtime_test = "clang-format --dry-run --Werror include/sdd/*.hpp src/*.cpp tests/*.cpp && cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure"
+runtime_test = "clang-format --dry-run --Werror include/sdd/*.hpp src/*.hpp src/*.cpp tests/*.cpp && cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure"
 
 [example]
 source = "src/greeting.c"

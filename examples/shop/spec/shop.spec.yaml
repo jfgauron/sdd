@@ -1,0 +1,255 @@
+spec_version: 1
+feature: shop
+title: Shop
+owner: shop-team
+status: draft
+summary: |
+  A small shop that shows most kinds of interface. Customers place orders over HTTP, their app
+  finds them with GraphQL, the payment service sends an event when an order is paid, and the
+  staff make reports with the command `shop-report`, which has a settings file.
+
+errors:
+  ERR-001: { title: Order not found, code: ORDER_NOT_FOUND, when: No order has the given ID. }
+  ERR-002: { title: Sold out, code: SOLD_OUT, when: The item has no stock left., http_status: 409 }
+  ERR-003: { title: Already paid, code: ALREADY_PAID, when: The order is paid., http_status: 409 }
+  ERR-004: { title: Invalid order, code: INVALID_ORDER, when: The request is not an order., http_status: 422 }
+  ERR-005: { title: Invalid settings, code: INVALID_SETTINGS, when: The settings file is not TOML or has other values. }
+  ERR-006: { title: Not allowed, code: NOT_ALLOWED, when: The caller gives no customer., http_status: 403 }
+
+contracts:
+  place_order:
+    kind: http
+    endpoint: POST /orders
+    description: Orders an item.
+    headers:
+      X-Customer: { type: string }
+    body:
+      type: object
+      additionalProperties: false
+      required: [item, quantity]
+      properties:
+        item: { type: string }
+        quantity: { type: integer, minimum: 1 }
+    error_code: /body/code
+    outcomes:
+      201:
+        headers:
+          Location: { type: string, pattern: "^/orders/", required: true }
+        body:
+          type: object
+          required: [order_id, status]
+          properties:
+            order_id: { type: string }
+            status: { const: pending }
+      403: { errors: [ERR-006] }
+      409: { errors: [ERR-002, ERR-003] }
+      422: { errors: [ERR-004], invalid_input: true }
+
+  cancel_order:
+    kind: http
+    endpoint: DELETE /orders/{order_id}
+    description: Cancels an order that is not paid.
+    path:
+      order_id: { type: string }
+    query:
+      reason: { type: string }
+    headers:
+      X-Customer: { type: string }
+    error_code: /body/code
+    outcomes:
+      204: {}
+      403: { errors: [ERR-006] }
+      409: { errors: [ERR-003] }
+
+  find_order:
+    kind: graphql
+    description: The status of an order, for the customer's app.
+    document: |
+      query FindOrder($id: ID!) { order(id: $id) { status } }
+    variables:
+      id: { type: string, required: true }
+    outcomes:
+      data:
+        data:
+          type: object
+          required: [order]
+          properties:
+            order: { type: object, required: [status], properties: { status: { type: string } } }
+      error: { errors: [ERR-001] }
+
+  order_paid:
+    kind: event
+    description: The payment service says that an order is paid.
+    channel: payments.order-paid
+    direction: consumed
+    payload:
+      type: object
+      required: [order_id]
+      properties:
+        order_id: { type: string }
+    outcomes:
+      accepted: {}
+      rejected: { errors: [ERR-001, ERR-003] }
+
+  order_placed:
+    kind: event
+    description: Tells the other services about a new order.
+    channel: shop.order-placed
+    direction: published
+    payload:
+      type: object
+      additionalProperties: false
+      required: [order_id, item]
+      properties:
+        order_id: { type: string }
+        item: { type: string }
+
+  report:
+    kind: cli
+    description: Writes the report of one day.
+    command: shop-report
+    arguments:
+      day: { type: string, format: date, required: true }
+    options:
+      --title: { type: string, description: The title. }
+      --quiet: { type: boolean, description: Print nothing. }
+    environment:
+      SHOP_CURRENCY: { type: string, description: Used instead of the settings. }
+    outcomes:
+      0: { stderr: empty }
+      1: { stdout: empty, stderr: { pattern: "^error: " }, errors: [ERR-005] }
+      2: { stdout: empty, stderr: { contains: "usage:" }, invalid_input: true }
+
+  report_file:
+    kind: file
+    description: The report of one day.
+    path: reports/{day}.csv
+    parameters:
+      day: { type: string, format: date }
+    direction: written
+    format: csv
+    content:
+      type: array
+      items:
+        type: object
+        additionalProperties: false
+        required: [title, currency]
+        properties:
+          title: { type: string }
+          currency: { type: string }
+
+  settings:
+    kind: file
+    description: The settings of the report.
+    path: shop.toml
+    direction: read
+    format: toml
+    content:
+      type: object
+      additionalProperties: false
+      required: [currency]
+      properties:
+        currency: { type: string, pattern: "^[A-Z]{3}$" }
+    outcomes:
+      accepted: {}
+      rejected: { errors: [ERR-005], invalid_input: true }
+
+requirements:
+  FR-001:
+    title: Place an order
+    contract: place_order
+    description: An order of an item in stock is pending, and the other services are told.
+    scenarios:
+      - given: 5 lamps in stock
+        when: the customer ana orders 2 lamps
+        then: the answer is 201 with status "pending", and order-placed is published
+    side_effects:
+      db: { orders: +1, stock: updated }
+      events: [shop.order-placed]
+  FR-002:
+    title: Refuse an order
+    contract: place_order
+    description: An order that is not valid, or of an item without stock, is refused.
+    scenarios:
+      - given: no chairs in stock
+        when: ana orders 1 chair
+        then: the answer is 409 with ERR-002
+      - given: any stock
+        when: ana orders 0 lamps
+        then: the answer is 422 with ERR-004
+    side_effects: {}
+    errors: [ERR-002, ERR-004]
+  FR-003:
+    title: Cancel an order
+    contract: cancel_order
+    description: An order can be cancelled until it is paid.
+    scenarios:
+      - given: a pending order
+        when: ana cancels it with the reason "too slow & late"
+        then: the answer is 204 and the reason is kept
+      - given: a paid order
+        when: ana cancels it
+        then: the answer is 409 with ERR-003
+    side_effects:
+      db: { orders: updated }
+    errors: [ERR-003]
+  FR-004:
+    title: Find an order in the app
+    contract: find_order
+    description: The app shows the status of an order.
+    scenarios:
+      - given: a pending order
+        when: the app asks for it, then for the order "nope"
+        then: it gets "pending", then the error ERR-001
+    side_effects: {}
+    errors: [ERR-001]
+  FR-005:
+    title: Mark an order as paid
+    contract: order_paid
+    description: The event of the payment service marks an order as paid, once.
+    scenarios:
+      - given: a pending order
+        when: its event comes twice
+        then: the order is paid, and the second event is rejected with ERR-003
+    side_effects:
+      db: { orders: updated }
+    errors: [ERR-001, ERR-003]
+  FR-006:
+    title: Make a report
+    contract: report
+    description: The command writes the report of a day in the directory reports.
+    scenarios:
+      - given: the settings currency = "EUR"
+        when: shop-report 2026-01-31 --title Sales is run
+        then: it ends with 0, and reports/2026-01-31.csv has the title Sales and the currency EUR
+    side_effects:
+      files: { created: ["reports/{day}.csv"] }
+  FR-008:
+    title: Refuse to make a report
+    contract: report
+    description: Without a day, or with invalid settings, no report is written.
+    scenarios:
+      - given: no arguments
+        when: shop-report is run
+        then: it ends with 2 and shows the usage
+      - given: the settings currency = 3
+        when: shop-report 2026-01-31 is run
+        then: it ends with 1 and the error INVALID_SETTINGS
+    side_effects: {}
+    errors: [ERR-005]
+  FR-007:
+    title: Read the settings
+    contract: settings
+    description: The settings are TOML with a currency.
+    scenarios:
+      - given: a file with currency = "euro"
+        when: the settings are read
+        then: the file is refused with ERR-005
+    side_effects: {}
+    errors: [ERR-005]
+
+security:
+  authz:
+    customer: [place_order, cancel_order, find_order]
+    anonymous: [find_order]
+  denied_error: ERR-006

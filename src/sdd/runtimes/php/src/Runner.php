@@ -15,7 +15,7 @@ use Sdd\Ir\Index;
  *         ->rule('BR-001', fn (Row $row) => ['status' => approve($row->get('total_cents'))])
  *         ->stateMachine('order', new OrderLifecycle())
  *         ->performance('place_order', function () { $svc = setup(); return fn () => $svc->placeOrder(...); })
- *         ->authorization('place_order', fn (string $role, Effects $effects) => placeAs($role, $effects));
+ *         ->authorization('place_order', fn (string $role, TestContext $ctx) => $ctx->interface('place_order')->use(inputs($role)));
  *
  * Errors are matched to the spec's error catalog by code: throw an exception with an
  * `errorCode()` method (or a public `errorCode` property) returning e.g. "CART_EMPTY".
@@ -38,6 +38,7 @@ final class Runner
     private array $authorization = [];
     /** @var list<array{list<string>, string, \Closure}> */
     private array $tests = [];
+    private ?Plan $plan = null;
 
     public static function new(): self
     {
@@ -114,9 +115,10 @@ final class Runner
     }
 
     /**
-     * Bind the authorization matrix for a contract: `$fn(string $role, Effects $effects)`
-     * calls it as `$role` with otherwise valid inputs, and throws if the call is refused.
-     * Wire `$effects` into your test doubles: a refused call must leave it empty.
+     * Bind the authorization matrix for a contract: `$fn(string $role, TestContext $ctx)`
+     * uses it as `$role` with otherwise valid inputs, and throws if the call is refused.
+     * For an interface, `$fn` can return the answer. Use the contract through `$ctx`: a
+     * refused call must have no side effects.
      */
     public function authorization(string $contract, callable $fn): self
     {
@@ -124,9 +126,18 @@ final class Runner
         return $this;
     }
 
+    /** What a test gets, for the bindings of a rule, which get none. */
+    public function context(): TestContext
+    {
+        return $this->plan?->current()
+            ?? throw new ConfigurationError('->context(): use it inside a binding, when the runner runs');
+    }
+
     /**
      * Register a test that verifies one spec item ("FR-001") or several (["FR-001", "FR-002"]).
-     * `$fn(TestContext $ctx)` throws to fail. In PHPUnit, prefer a test method marked #[Spec('FR-001')].
+     * `$fn(TestContext $ctx)` throws to fail. When it passes, sdd compares what left the
+     * program with the side_effects of its requirements, and requires that each answer of an
+     * interface was checked with expect(). In PHPUnit, prefer a test method marked #[Spec('FR-001')].
      *
      * @param string|list<string> $ids
      */
@@ -143,8 +154,9 @@ final class Runner
      */
     public function plan(array $methodTests = []): Plan
     {
-        $index = $this->index ?? Index::export($this->specPaths, $this->root ?? (getcwd() ?: '.'));
-        $plan = new Plan($index, $this->strict, $this->perfRuns);
+        $cli = new Cli($this->specPaths, $this->root ?? (getcwd() ?: '.'));
+        $index = $this->index ?? Index::export($cli);
+        $plan = $this->plan = new Plan($index, $this->strict, $this->perfRuns, $cli);
         $problems = [];
 
         $bind = static function (array $bindings, string $section, string $method) use ($index, &$problems): array {
@@ -204,7 +216,7 @@ final class Runner
                 continue;
             }
             try {
-                ($case['body'])();
+                $plan->run($name);
                 $outcomes[$name] = Outcome::passed();
             } catch (\Throwable $e) {
                 $outcomes[$name] = Outcome::failed($e->getMessage());

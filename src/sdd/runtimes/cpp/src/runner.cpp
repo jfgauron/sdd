@@ -1,20 +1,18 @@
 // The test runner: generated tests, registered tests, coverage and strict mode.
 
 #include <gtest/gtest.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <set>
 #include <sstream>
 
-#include "sdd/sdd.hpp"
+#include "session.hpp"
+#include "workers.hpp"
 
 #ifndef GTEST_FLAG_GET
 #define GTEST_FLAG_GET(name) ::testing::GTEST_FLAG(name)
@@ -124,17 +122,37 @@ const json* Row::value(const std::string& name) const {
   return it == values_.end() ? nullptr : &*it;
 }
 
-TestContext::TestContext(std::shared_ptr<const Index> index, Effects effects,
-                         std::optional<size_t> feature)
-    : index_(std::move(index)), effects_(std::move(effects)), feature_(feature) {}
+TestContext::TestContext(std::shared_ptr<const Index> index, std::optional<size_t> feature,
+                         std::shared_ptr<detail::Talk> talk)
+    : index_(std::move(index)), feature_(feature), talk_(std::move(talk)) {}
 
-ContractGuard TestContext::contract(const std::string& name) const {
+static std::pair<size_t, std::string> find_contract(const Index& index, const std::string& name,
+                                                    std::optional<size_t> prefer) {
   try {
-    auto [spec, id] = index_->resolve_in(name, "contracts", feature_);
-    return ContractGuard(index_->specs[spec], id);
+    return index.resolve_in(name, "contracts", prefer);
   } catch (const ConfigError& e) {
     throw Failure(e.what());
   }
+}
+
+ContractGuard TestContext::contract(const std::string& name) const {
+  auto [i, id] = find_contract(*index_, name, feature_);
+  return ContractGuard(index_->specs[i], id, talk_);
+}
+
+Interface TestContext::interface(const std::string& name) const {
+  auto [i, id] = find_contract(*index_, name, feature_);
+  return Interface(index_->specs[i], id, talk_);
+}
+
+Service TestContext::service(const std::string& name) const { return Service(name, talk_); }
+
+// GoogleTest runs one test at a time in a process (with --jobs too: see workers.hpp).
+static TestContext* running = nullptr;
+
+TestContext& context() {
+  if (!running) throw Failure("context: use it inside a binding, when the runner runs");
+  return *running;
 }
 
 namespace detail {
@@ -186,6 +204,8 @@ Runner& Runner::test_for(std::vector<std::string> ids, const std::string& name, 
 }
 
 int Runner::run(int argc, char** argv) {
+  std::cout.flush();
+  detail::observe();
   try {
     return execute(argc, argv).exit_code();
   } catch (const ConfigError& e) {
@@ -198,52 +218,23 @@ int Runner::run(int argc, char** argv) {
 // --- loading ------------------------------------------------------------------------------
 
 namespace {
-
-std::string shell_quote(const std::string& text) {
-  std::string out = "'";
-  for (char c : text) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
-  return out + "'";
-}
-
 std::string load_ir(const std::string& root, const std::vector<std::string>& paths) {
-  const char* env = std::getenv("SDD_BIN");
-  std::string bin = env && *env ? env : "sdd";
-  char errors_path[] = "/tmp/sdd-export-XXXXXX";
-  int fd = mkstemp(errors_path);
-  if (fd < 0) throw ConfigError("cannot create a temporary file for `" + bin + " export`");
-  close(fd);
-  std::string command = "cd " + shell_quote(root) + " && " + shell_quote(bin) + " export";
-  for (const auto& p : paths) command += " " + shell_quote(p);
-  command += " 2>" + shell_quote(errors_path);
-  std::string output;
-  int status = -1;
-  if (FILE* pipe = popen(command.c_str(), "r")) {
-    char buffer[65536];
-    size_t n;
-    while ((n = fread(buffer, 1, sizeof buffer, pipe)) > 0) output.append(buffer, n);
-    status = pclose(pipe);
-  }
-  std::ifstream errors_file(errors_path);
-  std::string errors((std::istreambuf_iterator<char>(errors_file)),
-                     std::istreambuf_iterator<char>());
-  std::remove(errors_path);
-  while (!errors.empty() && std::isspace(static_cast<unsigned char>(errors.back())))
-    errors.pop_back();
-  int code = status != -1 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-  if (code == 127 || status == -1) {
+  std::string bin = detail::sdd_bin();
+  detail::Process run = detail::run_sdd(root, "export", paths);
+  if (run.status == 127) {
     throw ConfigError("cannot run `" + bin +
-                      " export`: " + (errors.empty() ? "not found" : errors) +
+                      " export`: " + (run.errors.empty() ? "not found" : run.errors) +
                       ". Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN.");
   }
-  if (code != 0) {
-    throw ConfigError("`" + bin + " export " + join(paths, " ") + "` failed:\n" + errors);
+  if (run.status != 0) {
+    throw ConfigError("`" + bin + " export " + join(paths, " ") + "` failed:\n" + run.errors);
   }
-  return output;
+  return run.output;
 }
 
 // --- checks -------------------------------------------------------------------------------
 
-using Check = std::function<std::optional<std::string>()>;
+using Check = std::function<std::optional<std::string>(TestContext&, detail::Talk&)>;
 
 std::optional<std::string> check_rule_row(const ir::Spec& spec, const ir::Rule& rule, size_t number,
                                           const RuleFn& f) {
@@ -366,7 +357,8 @@ std::optional<std::string> check_performance(const ir::Budget& budget, const Per
 }
 
 std::optional<std::string> check_authorization(const ir::Spec& spec, const std::string& contract,
-                                               const std::string& role, const AuthzFn& f) {
+                                               const std::string& role, const AuthzFn& f,
+                                               TestContext& ctx, detail::Talk& talk) {
   bool allowed = false;
   for (const auto& [r, contracts] : spec.authz) {
     if (r == role) allowed = contains(contracts, contract);
@@ -377,8 +369,7 @@ std::optional<std::string> check_authorization(const ir::Spec& spec, const std::
     const ir::ErrorDef* def = spec.error(*denied);
     denial = *denied + " (" + (def ? def->code : "?") + ")";
   }
-  Effects effects;
-  Result<void> result = f(role, effects);
+  Result<void> result = f(role, ctx);
   if (result.ok()) {
     if (!allowed) {
       return "role `" + role + "` may not call `" + contract +
@@ -394,47 +385,88 @@ std::optional<std::string> check_authorization(const ir::Spec& spec, const std::
            " or success)";
   }
   if (allowed) return "role `" + role + "` may call `" + contract + "`, but was denied";
-  auto problems = compare(ir::SideEffects{}, effects.recorded());
-  if (problems.empty()) return std::nullopt;
-  return "role `" + role + "` was refused `" + contract +
-         "`, but the refused call had side effects:\n  - " + join(problems, "\n  - ");
-}
-
-/// After a registered test that passed without calling verify() or assert_none(): the
-/// recording checked against each of its requirements that declares side_effects.
-std::optional<std::string> auto_verify(const Index& index,
-                                       const std::vector<std::pair<size_t, std::string>>& checked,
-                                       const Effects& effects) {
-  if (::testing::Test::HasFailure() || ::testing::Test::IsSkipped() || effects.verified()) {
-    return std::nullopt;
-  }
-  for (const auto& [spec_i, id] : checked) {
-    const auto& expected = index.specs[spec_i]->requirement(id)->side_effects;
-    if (!expected) continue;
-    auto problems = compare(*expected, effects.recorded());
-    if (!problems.empty()) {
-      return "side effects do not match " + id +
-             " (checked after the test, which did not call verify() or assert_none()):\n  - " +
-             join(problems, "\n  - ");
-    }
+  talk.deny();
+  if (detail::not_seen().empty() && !talk.asked()) {
+    return "nobody saw what the refused call of `" + contract +
+           "` did: the binding must use the contract through its ctx";
   }
   return std::nullopt;
 }
 
 // --- GoogleTest glue ----------------------------------------------------------------------
 
+// (feature, kind, name); kind is requirement | outcome | rule | state | performance |
+// authorization
+using CoverageKey = std::tuple<std::string, std::string, std::string>;
+
+struct Planned {
+  std::string suite;
+  std::string name;
+  std::vector<CoverageKey> keys;
+  Check check;
+  std::optional<std::string> skip;
+  std::string source;
+  size_t feature;
+  std::vector<std::string> requirements = {};  // feature:FR-001
+  std::string full() const { return suite + "." + name; }
+  /// Whether nothing may run at the same time.
+  bool alone() const { return !keys.empty() && std::get<1>(keys.front()) == "performance"; }
+};
+
+using Outcomes = std::map<std::string, Outcome>;
+
+/// What the tests of a run share.
+struct RunState {
+  std::shared_ptr<const Index> index;
+  std::string root;
+  std::vector<std::string> spec_paths;
+  std::vector<Planned> planned;
+  std::unique_ptr<detail::Workers> workers;    // with --jobs
+  std::map<std::string, detail::Shown> shown;  // passed test -> what it shows
+  Outcomes outcomes;
+};
+
 /// One generated or registered test. All share this fixture class (GoogleTest requires
 /// one fixture class per suite).
 class SpecTest : public ::testing::Test {
  public:
-  SpecTest(Check check, std::optional<std::string> skip, std::string source)
-      : check_(std::move(check)), skip_(std::move(skip)), source_(std::move(source)) {}
+  SpecTest(std::shared_ptr<RunState> run, size_t number)
+      : run_(std::move(run)), number_(number), test_(run_->planned[number]) {}
 
   void TestBody() override {
-    if (skip_) GTEST_SKIP() << *skip_;
+    detail::Workers* workers = run_->workers.get();
+    if (workers && workers->copy()) {
+      if (test_.skip || test_.alone() || !workers->take(number_)) return;
+      check();
+      workers->tell(number_, result());
+      return;
+    }
+    if (test_.skip) GTEST_SKIP() << *test_.skip;
+    if (workers && test_.alone()) {
+      workers->wait();
+    } else if (workers) {
+      try {
+        if (auto told = workers->result(number_)) return repeat(*told);
+      } catch (const Failure& e) {
+        fail(e.what());
+        return;
+      }
+    }
+    check();
+  }
+
+ private:
+  void fail(const std::string& problem) { ADD_FAILURE_AT(test_.source.c_str(), -1) << problem; }
+
+  /// Run the test, then ask sdd what it saw.
+  void check() {
+    auto talk = std::make_shared<detail::Talk>(test_.full(), run_->root, run_->spec_paths,
+                                               test_.requirements);
+    TestContext ctx(run_->index, test_.feature, talk);
     std::optional<std::string> problem;
+    running = &ctx;
     try {
-      problem = check_();
+      problem = test_.check(ctx, *talk);
     } catch (const Failure& e) {
       problem = e.what();
     } catch (const std::exception& e) {
@@ -442,20 +474,55 @@ class SpecTest : public ::testing::Test {
     } catch (...) {
       problem = "uncaught exception";
     }
-    if (problem) ADD_FAILURE_AT(source_.c_str(), -1) << *problem;
+    running = nullptr;
+    std::vector<std::string> found = talk->finish();
+    if (problem) fail(*problem);
+    if (HasFailure() || IsSkipped()) return;  // the test keeps its own outcome
+    if (!found.empty()) {
+      fail(join(found, "\n"));
+    } else {
+      run_->shown[test_.full()] = talk->shown();
+    }
   }
 
- private:
-  Check check_;
-  std::optional<std::string> skip_;
-  std::string source_;
-};
+  /// What another process needs to repeat the outcome of this test.
+  json result() const {
+    const detail::Shown& shown = run_->shown[test_.full()];
+    json parts = json::array();
+    const auto& seen = *::testing::UnitTest::GetInstance()->current_test_info()->result();
+    for (int i = 0; i < seen.total_part_count(); ++i) {
+      const auto& part = seen.GetTestPartResult(i);
+      const char* file = part.file_name();
+      parts.push_back({part.type(), file ? file : "", part.line_number(), part.message()});
+    }
+    return {{"parts", parts},
+            {"uses", shown.uses},
+            {"proven", shown.proven},
+            {"unproven", shown.unproven}};
+  }
 
-using Outcomes = std::map<std::string, Outcome>;
+  void repeat(const json& told) {
+    for (const auto& part : told.at("parts")) {
+      std::string file = part[1].get<std::string>(), message = part[3].get<std::string>();
+      ::testing::internal::AssertHelper(part[0].get<::testing::TestPartResult::Type>(),
+                                        file.c_str(), part[2].get<int>(), message.c_str()) =
+          ::testing::Message();
+    }
+    if (HasFailure() || IsSkipped()) return;
+    detail::Shown& shown = run_->shown[test_.full()];
+    told.at("uses").get_to(shown.uses);
+    told.at("proven").get_to(shown.proven);
+    told.at("unproven").get_to(shown.unproven);
+  }
+
+  std::shared_ptr<RunState> run_;
+  size_t number_;
+  const Planned& test_;
+};
 
 class OutcomeListener : public ::testing::EmptyTestEventListener {
  public:
-  explicit OutcomeListener(std::shared_ptr<Outcomes> outcomes) : outcomes_(std::move(outcomes)) {}
+  explicit OutcomeListener(std::shared_ptr<RunState> run) : run_(std::move(run)) {}
 
   void OnTestEnd(const ::testing::TestInfo& info) override {
     const ::testing::TestResult& result = *info.result();
@@ -470,24 +537,11 @@ class OutcomeListener : public ::testing::EmptyTestEventListener {
     } else if (result.Skipped()) {
       outcome.kind = Outcome::Skipped;
     }
-    (*outcomes_)[std::string(info.test_suite_name()) + "." + info.name()] = outcome;
+    run_->outcomes[std::string(info.test_suite_name()) + "." + info.name()] = outcome;
   }
 
  private:
-  std::shared_ptr<Outcomes> outcomes_;
-};
-
-// (feature, kind, name); kind is requirement | rule | state | performance | authorization
-using CoverageKey = std::tuple<std::string, std::string, std::string>;
-
-struct Planned {
-  std::string suite;
-  std::string name;
-  std::vector<CoverageKey> keys;
-  Check check;
-  std::optional<std::string> skip;
-  std::string source;
-  std::string full() const { return suite + "." + name; }
+  std::shared_ptr<RunState> run_;
 };
 
 std::vector<CoverageKey> coverage_keys(const Index& index) {
@@ -495,11 +549,16 @@ std::vector<CoverageKey> coverage_keys(const Index& index) {
   for (const auto& spec : index.specs) {
     const std::string& f = spec->feature;
     for (const auto& r : spec->requirements) keys.emplace_back(f, "requirement", r.id);
+    for (const auto& c : spec->contracts) {
+      for (const auto& o : c.outcomes) keys.emplace_back(f, "outcome", c.name + "." + o);
+    }
     for (const auto& r : spec->rules) keys.emplace_back(f, "rule", r.id);
     for (const auto& s : spec->states) keys.emplace_back(f, "state", s.name);
     for (const auto& b : spec->performance) keys.emplace_back(f, "performance", b.contract);
     if (!spec->authz.empty()) {
-      for (const auto& c : spec->contracts) keys.emplace_back(f, "authorization", c.name);
+      for (const auto& c : spec->contracts) {
+        if (c.roles) keys.emplace_back(f, "authorization", c.name);
+      }
     }
   }
   return keys;
@@ -512,6 +571,10 @@ std::string label(const Index& index, const CoverageKey& key) {
     if (s->feature == feature) spec = s.get();
   }
   if (kind == "requirement") return name + " " + spec->requirement(name)->title;
+  if (kind == "outcome") {
+    auto dot = name.find('.');
+    return "outcome " + name.substr(dot + 1) + " of `" + name.substr(0, dot) + "`";
+  }
   if (kind == "rule") return name + " " + spec->rule(name)->title;
   if (kind == "state") return "state machine `" + name + "`";
   if (kind == "authorization") return "authorization for `" + name + "`";
@@ -524,21 +587,69 @@ std::string hint(const CoverageKey& key) {
     return "no test registered with SDD_TEST(" + quote_json(name) + ", ...) or .test(" +
            quote_json(name) + ", ...)";
   }
+  if (kind == "outcome") return "no passing test saw it";
   if (kind == "rule") return missing_binding("rule", name);
   if (kind == "state") return missing_binding("state_machine", name);
   if (kind == "authorization") return missing_binding("authorization", name);
   return missing_binding("performance", name);
 }
 
-std::vector<CoverageLine> coverage(const Index& index, const std::vector<Planned>& planned,
-                                   const Outcomes& outcomes) {
+/// The tests of a requirement that passed.
+std::vector<const Planned*> passed_tests(const RunState& run, const CoverageKey& key) {
+  std::vector<const Planned*> found;
+  for (const auto& test : run.planned) {
+    auto it = run.outcomes.find(test.full());
+    if (it != run.outcomes.end() && it->second.kind == Outcome::Passed &&
+        std::find(test.keys.begin(), test.keys.end(), key) != test.keys.end()) {
+      found.push_back(&test);
+    }
+  }
+  return found;
+}
+
+/// Why the passing tests of a requirement do not prove it, or "".
+std::string why_unproven(const RunState& run, const CoverageKey& key) {
+  const auto& [feature, kind, name] = key;
+  if (kind != "requirement") return "";
+  const ir::Requirement* requirement = nullptr;
+  for (const auto& spec : run.index->specs) {
+    if (spec->feature == feature) requirement = spec->requirement(name);
+  }
+  bool used = requirement->contract.empty(), proven = !requirement->side_effects;
+  std::string why = "no passing test of it used a contract";
+  for (const Planned* test : passed_tests(run, key)) {
+    auto it = run.shown.find(test->full());
+    if (it == run.shown.end()) continue;
+    const detail::Shown& shown = it->second;
+    for (const auto& use : shown.uses) {
+      used = used || (use[0] == feature && use[1] == requirement->contract);
+    }
+    proven = proven || shown.proven.count(feature + ":" + name);
+    auto told = shown.unproven.find(feature + ":" + name);
+    if (told != shown.unproven.end()) why = told->second;
+  }
+  if (!used) return "no passing test of it used `" + requirement->contract + "` through sdd";
+  if (proven) return "";
+  std::string unseen = detail::not_seen();
+  return "its side effects are not proven: " + (unseen.empty() ? why : unseen);
+}
+
+std::vector<CoverageLine> coverage(const RunState& run) {
+  const Index& index = *run.index;
   std::vector<CoverageLine> lines;
   for (const auto& key : coverage_keys(index)) {
     std::vector<const Outcome*> results;
-    for (const auto& test : planned) {
+    for (const auto& [test, shown] : run.shown) {
+      for (const auto& use : shown.uses) {
+        if (!use[2].empty() && key == CoverageKey(use[0], "outcome", use[1] + "." + use[2])) {
+          results.push_back(&run.outcomes.at(test));
+        }
+      }
+    }
+    for (const auto& test : run.planned) {
       if (std::find(test.keys.begin(), test.keys.end(), key) == test.keys.end()) continue;
-      auto it = outcomes.find(test.full());
-      if (it != outcomes.end()) results.push_back(&it->second);
+      auto it = run.outcomes.find(test.full());
+      if (it != run.outcomes.end()) results.push_back(&it->second);
     }
     size_t failed = 0, passed = 0;
     for (const Outcome* o : results) {
@@ -546,9 +657,13 @@ std::vector<CoverageLine> coverage(const Index& index, const std::vector<Planned
       passed += o->kind == Outcome::Passed;
     }
     CoverageLine line{std::get<0>(key), label(index, key), "", ""};
+    std::string unproven = passed > 0 ? why_unproven(run, key) : "";
     if (failed > 0) {
       line.status = "failed";
       line.detail = std::to_string(failed) + " failing test(s)";
+    } else if (!unproven.empty()) {
+      line.status = "unproven";
+      line.detail = unproven;
     } else if (passed > 0) {
       line.status = "passed";
       line.detail = std::to_string(results.size()) + " test(s)";
@@ -601,9 +716,38 @@ std::string filter_pattern(const std::string& name) {
 
 // --- execute ------------------------------------------------------------------------------
 
+namespace {
+
+/// Take `--jobs N` or `--jobs=N` out of the arguments.
+int take_jobs(std::vector<std::string>& args) {
+  int jobs = 1;
+  for (size_t i = 0; i < args.size();) {
+    if (args[i] != "--jobs" && args[i].rfind("--jobs=", 0) != 0) {
+      ++i;
+      continue;
+    }
+    bool apart = args[i] == "--jobs";
+    std::string value = !apart ? args[i].substr(7) : i + 1 < args.size() ? args[i + 1] : "";
+    if (value.empty() || value.size() > 4 ||
+        value.find_first_not_of("0123456789") != std::string::npos || std::stoi(value) < 1) {
+      throw ConfigError("--jobs needs a number of processes, for example --jobs 4");
+    }
+    jobs = std::stoi(value);
+    args.erase(args.begin() + i, args.begin() + i + (apart ? 2 : 1));
+  }
+  return jobs;
+}
+
+}  // namespace
+
 Report Runner::execute(int argc, char** argv) {
   auto specs = ir::parse(ir_text_ ? *ir_text_ : load_ir(root_, spec_paths_));
   auto index = std::make_shared<const Index>(std::move(specs));
+  auto run = std::make_shared<RunState>();
+  run->index = index;
+  run->root = root_;
+  run->spec_paths = spec_paths_;
+  std::vector<Planned>& planned = run->planned;
   std::vector<std::string> problems;
 
   using Key = std::pair<size_t, std::string>;
@@ -623,7 +767,6 @@ Report Runner::execute(int argc, char** argv) {
   auto perf = bind(performance_, "performance", "performance");
   auto authz = bind(authz_, "contracts", "authorization");
 
-  std::vector<Planned> planned;
   for (size_t spec_i = 0; spec_i < index->specs.size(); ++spec_i) {
     auto spec = index->specs[spec_i];
     const std::string& feature = spec->feature;
@@ -635,11 +778,12 @@ Report Runner::execute(int argc, char** argv) {
                   {{feature, "rule", rule.id}},
                   {},
                   std::nullopt,
-                  spec->source};
+                  spec->source,
+                  spec_i};
         if (binding == rules.end()) {
           p.skip = missing_binding("rule", rule.id);
         } else {
-          p.check = [spec, rule = &rule, row, f = binding->second] {
+          p.check = [spec, rule = &rule, row, f = binding->second](TestContext&, detail::Talk&) {
             return check_rule_row(*spec, *rule, row, f);
           };
         }
@@ -654,13 +798,13 @@ Report Runner::execute(int argc, char** argv) {
                   {{feature, "state", machine.name}},
                   {},
                   std::nullopt,
-                  spec->source};
+                  spec->source,
+                  spec_i};
         if (binding == states.end()) {
           p.skip = missing_binding("state_machine", machine.name);
         } else {
-          p.check = [spec, m = &machine, source = source, f = binding->second] {
-            return check_state(f, *m, source);
-          };
+          p.check = [spec, m = &machine, source = source, f = binding->second](
+                        TestContext&, detail::Talk&) { return check_state(f, *m, source); };
         }
         planned.push_back(std::move(p));
       }
@@ -673,20 +817,21 @@ Report Runner::execute(int argc, char** argv) {
                 {{feature, "performance", budget.contract}},
                 {},
                 std::nullopt,
-                spec->source};
+                spec->source,
+                spec_i};
       if (!latency) {
         p.skip = "throughput budgets need a load test; only latency is checked here";
       } else if (binding == perf.end()) {
         p.skip = missing_binding("performance", budget.contract);
       } else {
-        p.check = [spec, b = &budget, f = binding->second, runs = perf_runs_] {
-          return check_performance(*b, f, runs);
-        };
+        p.check = [spec, b = &budget, f = binding->second, runs = perf_runs_](
+                      TestContext&, detail::Talk&) { return check_performance(*b, f, runs); };
       }
       planned.push_back(std::move(p));
     }
     if (!spec->authz.empty()) {
       for (const auto& contract : spec->contracts) {
+        if (!contract.roles) continue;
         auto binding = authz.find({spec_i, contract.name});
         for (const auto& [role, _] : spec->authz) {
           Planned p{feature,
@@ -694,12 +839,14 @@ Report Runner::execute(int argc, char** argv) {
                     {{feature, "authorization", contract.name}},
                     {},
                     std::nullopt,
-                    spec->source};
+                    spec->source,
+                    spec_i};
           if (binding == authz.end()) {
             p.skip = missing_binding("authorization", contract.name);
           } else {
-            p.check = [spec, name = contract.name, role = role, f = binding->second] {
-              return check_authorization(*spec, name, role, f);
+            p.check = [spec, name = contract.name, role = role, f = binding->second](
+                          TestContext& ctx, detail::Talk& talk) {
+              return check_authorization(*spec, name, role, f, ctx, talk);
             };
           }
           planned.push_back(std::move(p));
@@ -713,7 +860,6 @@ Report Runner::execute(int argc, char** argv) {
   for (auto& [ids, name, fn] : tests) {
     std::vector<CoverageKey> keys;
     std::vector<std::string> requirements;
-    std::vector<std::pair<size_t, std::string>> checked;  // requirements, for the automatic check
     std::optional<size_t> feature;
     for (const auto& id : ids) {
       try {
@@ -723,7 +869,6 @@ Report Runner::execute(int argc, char** argv) {
         if (spec.requirement(item)) {
           keys.emplace_back(spec.feature, "requirement", item);
           requirements.push_back(spec.feature + ":" + item);
-          checked.emplace_back(spec_i, item);
         } else if (spec.rule(item)) {
           keys.emplace_back(spec.feature, "rule", item);
         } else if (spec.state_machine(item)) {
@@ -734,20 +879,11 @@ Report Runner::execute(int argc, char** argv) {
       }
     }
     if (!feature) continue;
-    std::optional<std::string> default_requirement;
-    if (requirements.size() == 1) default_requirement = requirements[0];
     const auto& spec = index->specs[*feature];
-    Planned p{spec->feature, name, keys, {}, std::nullopt, spec->source};
-    p.check = [index, fn = fn, default_requirement, feature,
-               checked]() -> std::optional<std::string> {
-      Effects::Resolver resolver = [index](const std::string& r) {
-        auto [spec_i, id] = index->resolve_in(r, "requirements");
-        return std::make_pair(id, index->specs[spec_i]->requirement(id)->side_effects);
-      };
-      Effects effects(resolver, default_requirement);
-      TestContext ctx(index, effects, feature);
+    Planned p{spec->feature, name, keys, {}, std::nullopt, spec->source, *feature, requirements};
+    p.check = [fn = fn](TestContext& ctx, detail::Talk&) -> std::optional<std::string> {
       fn(ctx);
-      return auto_verify(*index, checked, effects);
+      return std::nullopt;
     };
     planned.push_back(std::move(p));
   }
@@ -755,8 +891,11 @@ Report Runner::execute(int argc, char** argv) {
   if (!problems.empty()) throw ConfigError("invalid spec references:\n  " + join(problems, "\n  "));
 
   // GoogleTest flags, then substrings selecting tests (like `cargo test BR-001`).
-  std::vector<char*> args(argv, argv + argc);
-  if (args.empty()) args.push_back(const_cast<char*>("spec_tests"));
+  std::vector<std::string> given(argv, argv + argc);
+  if (given.empty()) given.push_back("spec_tests");
+  const int jobs = take_jobs(given);
+  std::vector<char*> args;
+  for (auto& arg : given) args.push_back(arg.data());
   int count = static_cast<int>(args.size());
   args.push_back(nullptr);
   ::testing::InitGoogleTest(&count, args.data());
@@ -782,23 +921,34 @@ Report Runner::execute(int argc, char** argv) {
   bool partial = std::string(GTEST_FLAG_GET(filter)) != "*";
   bool list_only = GTEST_FLAG_GET(list_tests);
 
-  auto outcomes = std::make_shared<Outcomes>();
-  for (const auto& test : planned) {
-    if (test.skip) (*outcomes)[test.full()] = Outcome{Outcome::Skipped, *test.skip};
-    ::testing::RegisterTest(
-        test.suite.c_str(), test.name.c_str(), nullptr, nullptr, test.source.c_str(), 1,
-        [check = test.check, skip = test.skip, source = test.source]() -> ::testing::Test* {
-          return new SpecTest(check, skip, source);
-        });
+  for (size_t i = 0; i < planned.size(); ++i) {
+    const Planned& test = planned[i];
+    if (test.skip) run->outcomes[test.full()] = Outcome{Outcome::Skipped, *test.skip};
+    ::testing::RegisterTest(test.suite.c_str(), test.name.c_str(), nullptr, nullptr,
+                            test.source.c_str(), 1,
+                            [run, i]() -> ::testing::Test* { return new SpecTest(run, i); });
   }
-  ::testing::UnitTest::GetInstance()->listeners().Append(new OutcomeListener(outcomes));
+  auto& listeners = ::testing::UnitTest::GetInstance()->listeners();
+  if (jobs > 1 && !list_only) {
+    if (GTEST_FLAG_GET(repeat) != 1) {
+      throw ConfigError("--jobs runs each test once: leave out --gtest_repeat");
+    }
+    run->workers = std::make_unique<detail::Workers>(jobs, planned.size());
+    if (run->workers->copy()) {  // the first process reports the results
+      delete listeners.Release(listeners.default_result_printer());
+      delete listeners.Release(listeners.default_xml_generator());
+      std::exit(RUN_ALL_TESTS());
+    }
+  }
+  listeners.Append(new OutcomeListener(run));
 
   Report report;
   report.tests_failed = RUN_ALL_TESTS() != 0;
-  report.outcomes = *outcomes;
+  run->workers.reset();
+  report.outcomes = run->outcomes;
   report.partial = partial;
   if (list_only) return report;
-  report.coverage = coverage(*index, planned, report.outcomes);
+  report.coverage = coverage(*run);
   bool uncovered = std::any_of(report.coverage.begin(), report.coverage.end(),
                                [](const CoverageLine& l) { return l.status != "passed"; });
   report.strict_failed = strict_ && !partial && !report.tests_failed && uncovered;

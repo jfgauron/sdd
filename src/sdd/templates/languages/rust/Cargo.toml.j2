@@ -10,6 +10,7 @@ serde = { version = "1", features = ["derive"] }
 [dev-dependencies]
 # sdd is vendored in vendor/sdd (refresh it with `sdd vendor`).
 sdd = { path = "vendor/sdd/src/sdd/runtimes/rust" }
+tempfile = "3"
 
 # Spec tests: generated from spec/ plus the requirement tests in tests/spec.rs.
 # `cargo test` runs them along with your other tests.

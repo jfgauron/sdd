@@ -40,6 +40,9 @@ license = "MIT-0"
 requires-python = ">=3.11"
 dependencies = {dependencies}
 
+[project.optional-dependencies]
+grpc = {grpc}
+
 [project.scripts]
 sdd = "sdd.cli:main"
 
@@ -66,15 +69,20 @@ def vendor_files(vendor_dir: str = VENDOR_DIR) -> dict[str, str | bytes]:
         rel = path.relative_to(source)
         if path.is_dir() or path.suffix == ".pyc" or path.name in SKIPPED_NAMES:
             continue
-        if rel.parts[0] == "runtimes" and SKIPPED_PARTS & set(rel.parts[2:-1]):
+        built = rel.parts[0] == "runtimes" and SKIPPED_PARTS & set(rel.parts[2:-1])
+        if built and rel.parts[:3] != ("runtimes", "jvm", "bin"):
             continue
         if "__pycache__" in rel.parts:
             continue
         files[f"{vendor_dir}/src/sdd/{rel.as_posix()}"] = path.read_bytes()
     dist = metadata.distribution("sdd")
-    dependencies = [req for req in dist.requires or [] if "extra ==" not in req]
+    requires = dist.requires or []
+    dependencies = [req for req in requires if "extra ==" not in req]
+    grpc = [
+        req.split(";")[0].strip() for req in requires if 'extra == "grpc"' in req.replace("'", '"')
+    ]
     files[f"{vendor_dir}/pyproject.toml"] = VENDOR_PYPROJECT.format(
-        version=dist.version, dependencies=json.dumps(dependencies)
+        version=dist.version, dependencies=json.dumps(dependencies), grpc=json.dumps(grpc)
     )
     return files
 
@@ -89,14 +97,13 @@ def project_files(name: str, language: str = "python") -> dict[str, str | bytes]
         "sdd_version": sdd.__version__,
         "target": lang.example_target.format(**forms),
         "vendor_dir": lang.vendor_dir,
-        "test_command": lang.test_command,
     }
     files: dict[str, str | bytes] = {
         path.format(**forms): render_template(lang.template(template), **context)
         for path, template in lang.files.items()
     }
+    files[".devcontainer/Dockerfile"] = lang.dockerfile()
     if lang.installer is not None:
-        files[".devcontainer/Dockerfile"] = lang.dockerfile()
         files[".devcontainer/install-toolchain.sh"] = lang.installer.read_bytes()
     files[".devcontainer/devcontainer.json"] = lang.devcontainer(name)
     files.update(vendor_files(lang.vendor_dir))
@@ -118,6 +125,8 @@ def write_files(target: Path, files: dict[str, str | bytes], force: bool = False
         path.parent.mkdir(parents=True, exist_ok=True)
         if isinstance(content, bytes):
             path.write_bytes(content)
+            if content.startswith(b"#!"):
+                path.chmod(0o755)
         else:
             path.write_text(content, encoding="utf-8")
         written.append(path)

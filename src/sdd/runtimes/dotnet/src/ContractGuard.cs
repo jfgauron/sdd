@@ -15,17 +15,29 @@ public sealed class ContractGuard
     private readonly Contract _contract;
     private readonly Spec _spec;
     private readonly JsonSerializerOptions _json;
+    private readonly Action<string?> _used;
+    private readonly Talk _talk;
+    private readonly string? _directory;
 
-    internal ContractGuard(Spec spec, string name, JsonSerializerOptions json)
+    internal ContractGuard(
+        Spec spec, string name, string? directory, JsonSerializerOptions json, Action<string?> used, Talk talk)
     {
         if (!spec.Contracts.TryGetValue(name, out var contract))
         {
             throw new SddFailure($"unknown contract `{name}` in {spec.Feature}");
         }
+        if (contract.Mode != "call")
+        {
+            throw new SddFailure(
+                $"contract `{name}` is a {contract.Kind} interface, not a function: use Interface(\"{name}\")");
+        }
         _name = name;
         _contract = contract;
         _spec = spec;
         _json = json;
+        _used = used;
+        _talk = talk;
+        _directory = directory is null ? null : Path.GetFullPath(directory);
     }
 
     /// <summary>
@@ -34,31 +46,26 @@ public sealed class ContractGuard
     /// </summary>
     public TOut Call<TIn, TOut>(TIn input, Func<TIn, TOut> f)
     {
-        CheckInput(input);
         TOut value;
         try
         {
-            value = f(input);
+            value = Run(input, f);
         }
         catch (Exception error) when (error is not SddFailure)
         {
             var (id, code) = Declared(error);
-            throw new SddFailure($"`{_name}` failed with {id} ({code}): {ErrorCodes.Describe(error)}");
+            // Still an error of the catalog: an authorization binding can let it through.
+            throw new SpecError(code, $"`{_name}` failed with {id} ({code}): {ErrorCodes.Describe(error)}", error);
         }
         if (_contract.Output is { } schema)
         {
-            Schemas.Validate(schema, ToJson(value, "output"), $"{_name} output");
+            Schemas.Validate(schema, ToJson(value, "output", _json), $"{_name} output");
         }
         return value;
     }
 
     /// <summary>Like <see cref="Call{TIn,TOut}"/> for code that returns nothing.</summary>
-    public void Call<TIn>(TIn input, Action<TIn> f) =>
-        Call<TIn, object?>(input, i =>
-        {
-            f(i);
-            return null;
-        });
+    public void Call<TIn>(TIn input, Action<TIn> f) => Call(input, Returning(f));
 
     /// <summary>Validate <paramref name="input"/>, call <paramref name="f"/>, and require it to fail with <paramref name="errorId"/>.</summary>
     public void ExpectError<TIn>(string errorId, TIn input, Action<TIn> f)
@@ -67,10 +74,9 @@ public sealed class ContractGuard
         {
             throw new SddFailure($"unknown error {errorId}");
         }
-        CheckInput(input);
         try
         {
-            f(input);
+            Run(input, Returning(f));
         }
         catch (Exception error) when (error is not SddFailure)
         {
@@ -85,14 +91,48 @@ public sealed class ContractGuard
         throw new SddFailure($"expected {errorId} ({expected.Code}), but `{_name}` succeeded");
     }
 
-    private void CheckInput<TIn>(TIn input) =>
-        Schemas.Validate(_contract.Input, ToJson(input, "input"), $"{_name} input");
+    private static Func<TIn, object?> Returning<TIn>(Action<TIn> f) => input =>
+    {
+        f(input);
+        return null;
+    };
 
-    private JsonNode? ToJson<T>(T value, string what)
+    /// <summary>Call <paramref name="f"/> while sdd looks at what leaves the process.</summary>
+    private TOut Run<TIn, TOut>(TIn input, Func<TIn, TOut> f)
+    {
+        Schemas.Validate(_contract.Input, ToJson(input, "input", _json), $"{_name} input");
+        _used(null);
+        _talk.Ask("begin", Request());
+        var failed = true;
+        try
+        {
+            var value = f(input);
+            failed = false;
+            return value;
+        }
+        finally
+        {
+            var end = Request();
+            end["failed"] = failed;
+            _talk.Ask("end", end);
+        }
+    }
+
+    private JsonObject Request()
+    {
+        var options = new JsonObject();
+        if (_directory is not null)
+        {
+            options["directory"] = _directory;
+        }
+        return new JsonObject { ["contract"] = $"{_spec.Feature}:{_name}", ["options"] = options };
+    }
+
+    internal static JsonNode? ToJson<T>(T value, string what, JsonSerializerOptions json)
     {
         try
         {
-            return value is JsonNode node ? node : JsonSerializer.SerializeToNode(value, _json);
+            return value is JsonNode node ? node : JsonSerializer.SerializeToNode(value, json);
         }
         catch (Exception e)
         {

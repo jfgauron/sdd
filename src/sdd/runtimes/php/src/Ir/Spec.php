@@ -35,6 +35,13 @@ final class Spec
         return $this->data['security']['authz'] ?? [];
     }
 
+    /** @return list<string> the contracts that the authorization matrix applies to */
+    public function roleContracts(): array
+    {
+        $contracts = $this->authz() === [] ? [] : $this->section('contracts');
+        return array_map('strval', array_keys(array_filter($contracts, static fn (array $c) => $c['roles'])));
+    }
+
     public function deniedError(): ?string
     {
         return $this->data['security']['denied_error'] ?? null;

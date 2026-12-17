@@ -7,14 +7,10 @@ requirements:
     description: Adds two integers.
     contract: add
     scenarios: [{given: 1 and 2, when: they are added, then: the result is 3}]
-    side_effects: {events: [Added]}
-  FR-002:
-    title: Add quietly
-    description: Adds two integers; its side effects are not specified.
-    contract: add
-    scenarios: [{given: 2 and 2, when: they are added, then: the result is 4}]
+    side_effects: {files: {created: [added.log]}}
 contracts:
   add:
+    kind: function
     description: Adds two integers.
     input:
       type: object

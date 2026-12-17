@@ -8,19 +8,26 @@ Configure it in pytest.ini / pyproject.toml:
 
 What it does:
 
+- runs the tests under observation, as `sdd test` does, when nobody observes them yet;
 - generates tests: each decision-table row, every (from, to) pair of each state
   machine, contract schemas and targets, and performance budgets;
 - links hand-written tests to spec items with @pytest.mark.spec("FR-001") and
   rejects markers that name unknown items;
-- provides the `sdd_effects` and `sdd_contract` fixtures, and checks the side effects
-  of a requirement test that did not call `sdd_effects.verify()` when it ends;
+- provides the `sdd_contract` and `sdd_service` fixtures;
+- when a test ends, compares what `sdd test` saw with the side effects that its requirements
+  declare, and requires that each answer of an interface was checked with `expect`;
+- counts a requirement as covered only when a passing test used its contract, and every
+  outcome of an interface only when a passing test saw it;
 - prints a coverage report and, in strict mode, fails when an item is not covered.
 """
 
 from __future__ import annotations
 
-import inspect
+import json
 import math
+import os
+import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -31,9 +38,10 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError
 
 from . import testing
+from .client import Talk, not_seen
 from .index import CoverageKey, Ref, SpecIndex
 from .loader import SpecError, discover, load_spec
-from .model import SideEffects, Spec
+from .model import Spec
 
 PLUGIN_NAME = "sdd-plugin"
 _RANK = {"passed": 0, "skipped": 1, "failed": 2}
@@ -52,6 +60,70 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=False,
         help="Fail if a spec item has no passing test.",
     )
+    group.addoption(
+        "--sdd-unseen",
+        action="store_true",
+        default=False,
+        help="Do not look at side effects, and start no services of wiring.yaml. "
+        "Requirements with side effects are then unproven.",
+    )
+
+
+# --- run under observation ------------------------------------------------------
+
+_ONLY_SHOWS = (
+    "help",
+    "version",
+    "collectonly",
+    "markers",
+    "showfixtures",
+    "show_fixtures_per_test",
+)
+
+# Runs pytest with the import path and the name of the first process.
+_AGAIN = (
+    "import json, sys; sys.path[:], sys.argv[0] = json.loads(sys.argv.pop(1)); "
+    "import pytest; sys.exit(pytest.main())"
+)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_load_initial_conftests(early_config: pytest.Config) -> Iterator[None]:
+    """Run the same tests in a process that sdd observes from its start, and end with its result.
+
+    This comes before the output is captured and before any code of the project is imported.
+    """
+    if _must_observe(early_config):
+        from .session import run
+        from .wiring import WiringError, find_wiring
+
+        try:
+            wiring = find_wiring(early_config.rootpath)
+        except WiringError as exc:
+            raise pytest.UsageError(f"sdd: {exc}") from exc
+        sys.stdout.flush()
+        raise SystemExit(run(_again(early_config), wiring))
+    return (yield)
+
+
+def _must_observe(config: pytest.Config) -> bool:
+    if not config.getini("sdd_specs") or os.environ.get("SDD_SESSION"):
+        return False
+    options = config.known_args_namespace
+    if options.sdd_unseen:
+        # In the environment, so that the processes of pytest-xdist know it as well.
+        os.environ["SDD_UNSEEN"] = "the tests ran with --sdd-unseen: nobody saw what they did"
+    if os.environ.get("SDD_UNSEEN") or any(getattr(options, o, False) for o in _ONLY_SHOWS):
+        return False
+    # A program gave its own objects to pytest.main(): they cannot go to another process.
+    return not config.invocation_params.plugins
+
+
+def _again(config: pytest.Config) -> list[str]:
+    flags = subprocess._args_from_interpreter_flags()  # type: ignore[attr-defined]
+    same = json.dumps([sys.path, sys.argv[0]])
+    arguments = [os.fspath(a) for a in config.invocation_params.args]
+    return [sys.executable, *flags, "-c", _AGAIN, same, *arguments]
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -67,11 +139,15 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError(f"sdd: {exc}") from exc
     if not files:
         raise pytest.UsageError(f"sdd: no *.spec.yaml files found in {', '.join(map(str, paths))}")
-    config.pluginmanager.register(SddPlugin(config, index), PLUGIN_NAME)
+    plugin = SddPlugin(config, index)
+    config.pluginmanager.register(plugin, PLUGIN_NAME)
+    testing._GUARDS.append(plugin.guard)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     testing.clear_bindings()
+    if config.pluginmanager.has_plugin(PLUGIN_NAME):
+        testing._GUARDS.pop()
 
 
 def _plugin(config: pytest.Config) -> SddPlugin:
@@ -85,30 +161,27 @@ def _plugin(config: pytest.Config) -> SddPlugin:
 
 
 @pytest.fixture
-def sdd_effects(request: pytest.FixtureRequest) -> testing.Effects:
-    """Side-effect recorder; `verify()` checks it against the marked requirement."""
+def sdd_service(request: pytest.FixtureRequest) -> Callable[[str], testing.ServiceGuard]:
+    """`sdd_service("billing")`: a service of wiring.yaml.
+
+    `.address` lets the test prepare or read it; `.answer("charge", {"status": 402})` says
+    what a fake answers in this test; `.received()` gives what arrived.
+    """
     plugin = _plugin(request.config)
-    requirements = [
-        ref
-        for ref in getattr(request.node, "sdd_refs", [])
-        if ref.id in plugin.index.specs[ref.feature].requirements
-    ]
-    default = str(requirements[0]) if len(requirements) == 1 else None
-    return testing.Effects(resolver=plugin.resolve_requirement, default=default)
+    return lambda name: testing.ServiceGuard(name, plugin.talk)
 
 
 @pytest.fixture
 def sdd_contract(
     request: pytest.FixtureRequest,
-) -> Callable[..., testing.ContractGuard]:
-    """`sdd_contract("place_order", fn=None)` returns a guard that enforces the contract."""
-    plugin = _plugin(request.config)
+) -> Callable[..., Any]:
+    """`sdd_contract("place_order", fn)` returns a guard that enforces the contract.
 
-    def make(name: str, fn: Callable[..., Any] | None = None) -> testing.ContractGuard:
-        ref = plugin.index.resolve_kind(name, "contracts")
-        return testing.ContractGuard(plugin.index.specs[ref.feature], ref.id, fn)
-
-    return make
+    A function contract gives a `ContractGuard`, which calls `fn`. Any other kind gives an
+    `InterfaceGuard`, which uses the real interface. Its options are `directory=`,
+    `environment=`, `timeout=`, and `base_url=` for a server that sdd does not start.
+    """
+    return _plugin(request.config).guard
 
 
 # --- the plugin -----------------------------------------------------------------
@@ -126,10 +199,45 @@ class SddPlugin:
         self.deselected = 0
         self.bound: dict[tuple[str, Ref], Any] = {}
         self.strict_failure = False
+        self.running: str | None = None
+        self.talk = Talk()  # that of the running test
+        self.proven: dict[str, set[str]] = {}  # test -> requirements, as feature:FR-001
+        self.unproven: dict[str, dict[str, str]] = {}  # test -> requirement -> why
+        # test -> the (feature, contract, outcome) it used; outcome is None for a function
+        self.uses: dict[str, set[tuple[str, str, str | None]]] = {}
 
-    def resolve_requirement(self, ref: str) -> tuple[Spec, str]:
-        resolved = self.index.resolve_kind(ref, "requirements")
-        return self.index.specs[resolved.feature], resolved.id
+    def guard(self, ref: str, fn: Callable[..., Any] | None = None, **options: Any) -> Any:
+        found = self.index.resolve_kind(ref, "contracts")
+        uses = self.uses.setdefault(self.running or "", set())
+        return testing.guard(
+            self.index.specs[found.feature],
+            found.id,
+            fn,
+            on_use=lambda name, outcome: uses.add((found.feature, name, outcome)),
+            talk=self.talk,
+            **options,
+        )
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_protocol(self, item: pytest.Item) -> Iterator[None]:
+        self.running = item.nodeid
+        self.talk = Talk(
+            item.nodeid,
+            [str(path) for path in self.index.paths.values()],
+            [f"{r.feature}:{r.id}" for r in self._requirements(item)],
+        )
+        try:
+            return (yield)
+        finally:
+            self.talk.finish()  # after a failure, or what the teardown of fixtures did
+            self.running = None
+
+    def _requirements(self, item: pytest.Item) -> list[Ref]:
+        return [
+            ref
+            for ref in getattr(item, "sdd_refs", [])
+            if ref.id in self.index.specs[ref.feature].requirements
+        ]
 
     def binding(self, kind: str, ref: Ref) -> Any:
         return self.bound.get((kind, ref))
@@ -181,28 +289,43 @@ class SddPlugin:
     @pytest.hookimpl(wrapper=True)
     def pytest_runtest_call(self, item: pytest.Item) -> Iterator[None]:
         result = yield  # raises if the test failed: then there is nothing more to check
-        requirements = [
-            (ref.id, self.index.specs[ref.feature].requirements[ref.id].side_effects)
-            for ref in getattr(item, "sdd_refs", [])
-            if ref.id in self.index.specs[ref.feature].requirements
-        ]
-        if any(expected is not None for _, expected in requirements):
-            effects = getattr(item, "funcargs", {}).get("sdd_effects")
-            if effects is None:
-                testing.auto_verify(
-                    testing.Effects(),
-                    requirements,
-                    "checked after the test, which did not use the sdd_effects fixture",
-                )
-            else:
-                testing.auto_verify(effects, requirements)
+        found = self.talk.finish()
+        self.proven[item.nodeid] = set(found["proven"])
+        self.unproven[item.nodeid] = found["unproven"]
+        problems = list(found["problems"])
+        problems += [problem for problem in self.talk.broken if problem not in problems]
+        if self._requirements(item):
+            problems += [
+                f"`{name}` was used, but its outcome was never checked: add .expect(...)"
+                for name in dict.fromkeys(self.talk.unchecked)
+            ]
+        if problems:
+            raise AssertionError("\n".join(problems))
         return result
 
-    # results
+    # results: they travel in the report, because the test may run in a worker of pytest-xdist
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item: pytest.Item) -> Iterator[None]:
+        report = yield
+        name = item.nodeid
+        report.sdd_found = {
+            "covers": [list(key) for key in self.covers.get(name, ())],
+            "proven": sorted(self.proven.get(name, ())),
+            "unproven": self.unproven.get(name, {}),
+            "uses": [list(use) for use in self.uses.get(name, ())],
+        }
+        return report
 
     def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
-        if report.nodeid not in self.covers:
+        found = getattr(report, "sdd_found", None)
+        if found is None:
             return
+        self.covers[report.nodeid] = [tuple(key) for key in found["covers"]]
+        self.proven[report.nodeid] = set(found["proven"])
+        self.unproven[report.nodeid] = found["unproven"]
+        # a guard that a fixture made still adds to the same set
+        self.uses.setdefault(report.nodeid, set()).update(tuple(use) for use in found["uses"])
         if report.failed:
             outcome = "failed"
         elif report.skipped:
@@ -228,10 +351,19 @@ class SddPlugin:
                 outcomes.setdefault(key, []).append(outcome)
                 if nodeid in self.skip_reasons:
                     reasons[key] = self.skip_reasons[nodeid]
+        passed = [nodeid for nodeid, outcome in self.outcomes.items() if outcome == "passed"]
+        for nodeid in passed:
+            for feature, contract, seen in self.uses.get(nodeid, ()):
+                if seen is not None:
+                    outcomes[(feature, "outcome", f"{contract}.{seen}")].append("passed")
         result = {}
         for key, results in outcomes.items():
             if "failed" in results:
                 result[key] = ("failed", f"{results.count('failed')} failing test(s)")
+            elif "passed" in results and (unused := self._unused_contract(key, passed)):
+                result[key] = ("unproven", f"no passing test of it used `{unused}` through sdd")
+            elif "passed" in results and (why := self._why_unproven(key, passed)):
+                result[key] = ("unproven", why)
             elif "passed" in results:
                 result[key] = ("passed", f"{len(results)} test(s)")
             elif results:
@@ -240,7 +372,48 @@ class SddPlugin:
                 result[key] = ("missing", _missing_hint(key))
         return result
 
+    def _unused_contract(self, key: CoverageKey, passed: list[str]) -> str | None:
+        """The contract of a requirement, when none of its passing tests used it."""
+        feature, kind, name = key
+        if kind != "requirement":
+            return None
+        contract = self.index.specs[feature].requirements[name].contract
+        if contract is None:
+            return None
+        for nodeid in passed:
+            if key in self.covers[nodeid] and any(
+                (used_in, used) == (feature, contract)
+                for used_in, used, _ in self.uses.get(nodeid, ())
+            ):
+                return None
+        return contract
+
+    def _why_unproven(self, key: CoverageKey, passed: list[str]) -> str | None:
+        """Why nobody knows that the declared side effects are the real ones."""
+        feature, kind, name = key
+        if (
+            kind != "requirement"
+            or self.index.specs[feature].requirements[name].side_effects is None
+        ):
+            return None
+        ref = f"{feature}:{name}"
+        tests = [nodeid for nodeid in passed if key in self.covers[nodeid]]
+        if any(ref in self.proven.get(nodeid, ()) for nodeid in tests):
+            return None
+        told = [self.unproven.get(nodeid, {}).get(ref) for nodeid in tests]
+        return "its side effects are not proven: " + (
+            not_seen() or next(filter(None, told), "no passing test of it used a contract")
+        )
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: Any, error: object) -> None:
+        """A worker of pytest-xdist ended. All workers collect, and deselect, the same tests."""
+        self.deselected = max(self.deselected, getattr(node, "workeroutput", {}).get("sdd", 0))
+
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
+        if hasattr(self.config, "workeroutput"):
+            self.config.workeroutput["sdd"] = self.deselected
+            return  # a worker knows only a part of the results
         if not self.strict or self.deselected or exitstatus != 0:
             return
         if any(status != "passed" for status, _ in self.coverage().values()):
@@ -278,6 +451,8 @@ def _missing_hint(key: CoverageKey) -> str:
     feature, kind, name = key
     if kind == "requirement":
         return f"no test marked @pytest.mark.spec({name!r})"
+    if kind == "outcome":
+        return "no passing test saw it"
     return f"no binding: @sdd.testing.{_decorator(kind)}({name!r})"
 
 
@@ -293,13 +468,15 @@ class SpecFile(pytest.File):
         feature = self.feature
 
         for name, contract in spec.contracts.items():
+            if contract.kind != "function":
+                continue  # loading the spec checked it, and its outcomes need real tests
             yield SpecItem.from_parent(
                 self,
                 name=f"{name}[schema]",
                 check=lambda c=contract: check_contract_schemas(c.input, c.output),
                 covers=[],
             )
-            if contract.kind == "function" and contract.target:
+            if contract.target:
                 yield SpecItem.from_parent(
                     self,
                     name=f"{name}[target]",
@@ -342,18 +519,17 @@ class SpecFile(pytest.File):
                 covers=[(feature, "performance", name)],
             )
 
-        if spec.security.authz:
-            for name in spec.contracts:
-                ref = Ref(feature, name)
-                for role in spec.security.authz:
-                    yield SpecItem.from_parent(
-                        self,
-                        name=f"{name}[as-{role}]",
-                        check=lambda r=ref, ro=role: check_authorization(
-                            spec, r.id, ro, _require(plugin, "authorization", r)
-                        ),
-                        covers=[(feature, "authorization", name)],
-                    )
+        for name in spec.role_contracts():
+            ref = Ref(feature, name)
+            for role in spec.security.authz:
+                yield SpecItem.from_parent(
+                    self,
+                    name=f"{name}[as-{role}]",
+                    check=lambda r=ref, ro=role: check_authorization(
+                        spec, r.id, ro, _require(plugin, "authorization", r), plugin.talk
+                    ),
+                    covers=[(feature, "authorization", name)],
+                )
 
 
 class SpecItem(pytest.Item):
@@ -491,23 +667,29 @@ def check_performance(spec: Spec, name: str, factory: Any, runs: int) -> None:
         _fail(f"`{name}` over {runs} runs:\n  - " + "\n  - ".join(problems))
 
 
-def check_authorization(spec: Spec, contract: str, role: str, binding: Any) -> None:
+class _Denied(Exception):
+    """An interface answered with the error that refuses a role."""
+
+    def __init__(self, error_id: str) -> None:
+        super().__init__(f"it answered with {error_id}")
+        self.code = error_id
+
+
+def check_authorization(spec: Spec, contract: str, role: str, binding: Any, talk: Talk) -> None:
     allowed = contract in spec.security.authz[role]
     denied_id = spec.security.denied_error
     denial = f"{denied_id} ({spec.errors[denied_id].code})" if denied_id else "a PermissionError"
 
     def is_denial(exc: Exception) -> bool:
         if denied_id:
-            code = testing.error_code_of(exc)
+            code = exc.code if isinstance(exc, _Denied) else testing.error_code_of(exc)
             return testing.error_matches(denied_id, spec.errors[denied_id], code)
         return isinstance(exc, PermissionError)
 
-    effects = testing.Effects()
     try:
-        if _accepts_effects(binding):
-            binding(role, effects=effects)
-        else:
-            binding(role)
+        result = binding(role)
+        if isinstance(result, testing.Answer) and denied_id and result.error == denied_id:
+            raise _Denied(denied_id)
     except Exception as exc:
         if not is_denial(exc):
             raise AssertionError(
@@ -516,22 +698,14 @@ def check_authorization(spec: Spec, contract: str, role: str, binding: Any) -> N
             ) from exc
         if allowed:
             _fail(f"role `{role}` may call `{contract}`, but was denied")
-        problems = testing.compare_side_effects(SideEffects(), effects)
-        if problems:
+        talk.denied = True
+        if f"{spec.feature}:{contract}" not in talk.contracts and not not_seen():
             _fail(
-                f"role `{role}` was refused `{contract}`, but the refused call had side effects:"
-                "\n  - " + "\n  - ".join(problems)
+                f"nobody saw what the refused call of `{contract}` did: the binding must use "
+                f"the contract with sdd.testing.contract({contract!r}, ...)"
             )
         return
     if not allowed:
         _fail(
             f"role `{role}` may not call `{contract}`, but the call succeeded (expected {denial})"
         )
-
-
-def _accepts_effects(binding: Any) -> bool:
-    try:
-        parameters = inspect.signature(binding).parameters.values()
-    except (TypeError, ValueError):
-        return False
-    return any(p.name == "effects" or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)

@@ -10,6 +10,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
+from .contracts import KINDS
 from .model import Spec
 
 SPEC_SUFFIXES = (".spec.yaml", ".spec.yml")
@@ -46,9 +47,13 @@ def load_spec(path: Path) -> Spec:
         raise SpecError(path, "a spec file must contain a YAML mapping")
     data = _resolve_refs(data, path.parent, frozenset({path.resolve()}))
     try:
-        return Spec.model_validate(data)
+        spec = Spec.model_validate(data)
     except ValidationError as exc:
         raise SpecError(path, "invalid spec\n" + _format(exc)) from exc
+    for name, contract in spec.contracts.items():
+        if contract.kind == "grpc" and not (path.parent / contract.proto).is_file():
+            raise SpecError(path, f"contracts.{name}.proto: no file {contract.proto}")
+    return spec
 
 
 def _read(path: Path) -> Any:
@@ -81,5 +86,9 @@ def _format(exc: ValidationError) -> str:
     lines = []
     for err in exc.errors():
         location = ".".join(str(part) for part in err["loc"]) or "<root>"
-        lines.append(f"  {location}: {err['msg']}")
+        message = err["msg"]
+        if err["type"].startswith("union_tag"):
+            kinds = "\n".join(f"      {kind}: {who}" for kind, who in KINDS.items())
+            message = f"`kind` must say who uses the contract, and how:\n{kinds}"
+        lines.append(f"  {location}: {message}")
     return "\n".join(lines)

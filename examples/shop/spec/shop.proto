@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+package shop.v1;
+
+service Orders {
+  rpc GetOrder(GetOrderRequest) returns (Order);
+  rpc WatchOrders(WatchOrdersRequest) returns (stream Order);
+}
+
+message GetOrderRequest {
+  string order_id = 1;
+}
+
+message WatchOrdersRequest {
+  string customer = 1;
+}
+
+message Order {
+  string order_id = 1;
+  string customer = 2;
+  string status = 3;
+}

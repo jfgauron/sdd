@@ -34,6 +34,7 @@ final class Extension implements PHPUnitExtension
 {
     public function bootstrap(Configuration $configuration, Facade $facade, ParameterCollection $parameters): void
     {
+        Observe::start();
         Session::$extension = true;
         Session::$partial = $configuration->hasFilter()
             || $configuration->hasExcludeFilter()
@@ -44,6 +45,8 @@ final class Extension implements PHPUnitExtension
             || $configuration->hasCliArguments()
             || $configuration->includeTestSuite() !== ''
             || $configuration->excludeTestSuite() !== '';
+
+        ParaTest::start();
 
         $record = static function (Test $test, Outcome $outcome): void {
             if (!$test instanceof TestMethod) {
@@ -108,6 +111,10 @@ final class Extension implements PHPUnitExtension
             new class () implements ApplicationFinishedSubscriber {
                 public function notify(ApplicationFinished $event): void
                 {
+                    if (ParaTest::isWorker()) {
+                        ParaTest::keep();
+                        return;
+                    }
                     $exit = Extension::finish($event->shellExitCode());
                     if ($exit !== $event->shellExitCode()) {
                         exit($exit);

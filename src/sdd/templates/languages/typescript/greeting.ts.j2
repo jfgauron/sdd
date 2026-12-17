@@ -1,8 +1,6 @@
 // Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
-
-export interface Events {
-  publish(name: string): void;
-}
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 
 export interface GreetRequest {
   name: string;
@@ -23,9 +21,10 @@ export class GreetingError extends Error {
   }
 }
 
-export function greet(request: GreetRequest, events: Events | null = null): Greeting {
+/** Greet someone, and add the name to greetings.log in `directory`. */
+export function greet(request: GreetRequest, directory: string): Greeting {
   const name = request.name.trim();
   if (!name) throw new GreetingError("EMPTY_NAME", "the name is blank");
-  events?.publish("Greeted");
+  appendFileSync(join(directory, "greetings.log"), `${name}\n`);
   return { message: `Hello, ${name}!` };
 }

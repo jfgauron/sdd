@@ -1,10 +1,10 @@
 //! Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
 
-use serde::{Deserialize, Serialize};
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::Path;
 
-pub trait Events {
-    fn publish(&self, name: &str);
-}
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub struct GreetRequest {
@@ -16,9 +16,10 @@ pub struct Greeting {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub enum GreetingError {
     EmptyName,
+    Log(io::Error),
 }
 
 impl GreetingError {
@@ -26,21 +27,23 @@ impl GreetingError {
     pub fn code(&self) -> &'static str {
         match self {
             GreetingError::EmptyName => "EMPTY_NAME",
+            GreetingError::Log(_) => "LOG_FAILED", // not in the spec: a test that gets it fails
         }
     }
 }
 
-pub fn greet(
-    request: &GreetRequest,
-    events: Option<&dyn Events>,
-) -> Result<Greeting, GreetingError> {
+/// Greets someone, and adds the name to greetings.log in `directory`.
+pub fn greet(request: &GreetRequest, directory: &Path) -> Result<Greeting, GreetingError> {
     let name = request.name.trim();
     if name.is_empty() {
         return Err(GreetingError::EmptyName);
     }
-    if let Some(events) = events {
-        events.publish("Greeted");
-    }
+    File::options()
+        .append(true)
+        .create(true)
+        .open(directory.join("greetings.log"))
+        .and_then(|mut log| writeln!(log, "{name}"))
+        .map_err(GreetingError::Log)?;
     Ok(Greeting {
         message: format!("Hello, {name}!"),
     })

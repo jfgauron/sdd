@@ -32,6 +32,7 @@ def spec_data() -> dict:
         "contracts": {
             "do_thing": {
                 "description": "Does the thing.",
+                "kind": "function",
                 "input": {"type": "object"},
                 "raises": ["ERR-001"],
             }

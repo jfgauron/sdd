@@ -5,4 +5,4 @@ from .model import Spec
 from .render import render_markdown
 
 __all__ = ["Spec", "SpecError", "discover", "load_spec", "render_markdown"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

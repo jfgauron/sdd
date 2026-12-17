@@ -2,7 +2,7 @@
 
 # The runtime's own tests. Most scenarios run RSpec in a subprocess on a generated
 # spec file that uses the runtime on spec/fixtures/calc.spec.yaml (read through
-# `sdd export`, so the sdd CLI must be installed).
+# `sdd export`, so the sdd CLI must be installed). Run them with `sdd test -- bundle exec rspec`.
 
 require "fileutils"
 require "json"
@@ -16,6 +16,7 @@ module Scenario
 
   PRELUDE = <<~RUBY.freeze
     require "sdd/rspec"
+    require "tmpdir"
 
     class CalcError < StandardError
       attr_reader :code
@@ -26,12 +27,20 @@ module Scenario
       end
     end
 
-    def add(a, b, events: nil, role: "user")
+    # Writes added.log in `directory`, if there is one.
+    def add(a, b, directory: nil, role: "user")
       raise CalcError, "FORBIDDEN" unless role == "user"
       raise CalcError, "TOO_BIG" if a >= 1000 || b >= 1000
 
-      events&.event("Added")
+      File.write(File.join(directory, "added.log"), "x") if directory
       a + b
+    end
+
+    # Calls the block through the contract `add`, in a new directory.
+    def add_in_directory(ctx)
+      Dir.mktmpdir do |dir|
+        ctx.contract("add", directory: dir) { |i| yield i[:a], i[:b], dir }.call(a: 1, b: 2)
+      end
     end
 
     def sign(n)
@@ -57,24 +66,24 @@ module Scenario
       def state_of(door) = door[:state]
     end
 
-    Sdd::RSpec.setup(specs: [#{FIXTURES.inspect}], strict: true, perf_runs: 5)
+    Sdd::RSpec.setup(specs: [#{File.join(FIXTURES, 'calc.spec.yaml').inspect}], strict: true, perf_runs: 5)
   RUBY
 
   RULE = 'Sdd.rule("BR-001") { |n:| { sign: sign(n) } }'
   DOOR = 'Sdd.state_machine("door", Door.new)'
   PERF = 'Sdd.performance("add") { -> { add(1, 2) } }'
-  AUTHZ = 'Sdd.authorization("add") { |role, effects| add(1, 2, events: effects, role: role) }'
+  AUTHZ = <<~RUBY
+    Sdd.authorization("add") do |role, ctx|
+      add_in_directory(ctx) { |a, b, dir| add(a, b, directory: dir, role: role) }
+    end
+  RUBY
   TEST = <<~RUBY
     RSpec.describe "calc" do
       it "adds numbers", spec: "FR-001" do
-        sum = sdd_contract("add") { |i| add(i[:a], i[:b], events: sdd_effects) }.call(a: 1, b: 2)
-        raise "wrong sum" unless sum == 3
-
-        sdd_effects.verify
-      end
-
-      it "adds without declared effects", spec: "FR-002" do
-        raise "wrong sum" unless add(2, 2, events: sdd_effects) == 4
+        Dir.mktmpdir do |dir|
+          sum = sdd_contract("add", directory: dir) { |i| add(i[:a], i[:b], directory: dir) }.call(a: 1, b: 2)
+          raise "wrong sum" unless sum == 3
+        end
       end
     end
   RUBY
@@ -97,10 +106,10 @@ module Scenario
   end
 
   # Run RSpec on the prelude plus `parts` (bindings and tests).
-  def run_scenario(*parts, args: [], env: {})
+  def run_scenario(*parts, args: [], env: {}, prelude: PRELUDE)
     Dir.mktmpdir do |dir|
       FileUtils.mkdir_p(File.join(dir, "t"))
-      File.write(File.join(dir, "t", "scenario_spec.rb"), [PRELUDE, *parts].join("\n"))
+      File.write(File.join(dir, "t", "scenario_spec.rb"), [prelude, *parts].join("\n"))
       out_json = File.join(dir, "out.json")
       command = [Gem.ruby, "-I", LIB, Gem.bin_path("rspec-core", "rspec"), "--default-path", "t",
                  "--format", "progress", "--format", "json", "--out", out_json, *args]

@@ -1,32 +1,24 @@
-"""Requirement tests: each one is marked with the spec item it verifies."""
+"""Requirement tests: each one is marked with the spec item it verifies.
+
+Run them with `pytest`: sdd sees what the code does outside the program, and compares that
+with the `side_effects` of the requirement.
+"""
 
 import pytest
 
 from {{ package }}.greeting import greet
 
 
-class FakeEvents:
-    """Test double that reports to the sdd effects recorder."""
-
-    def __init__(self, effects):
-        self.effects = effects
-
-    def publish(self, name: str) -> None:
-        self.effects.event(name)
-
-
 @pytest.mark.spec("FR-001")
-def test_greet_a_person_by_name(sdd_contract, sdd_effects):
-    greet_ = sdd_contract("greet", lambda name: greet(name, FakeEvents(sdd_effects)))
+def test_greet_a_person_by_name(sdd_contract, tmp_path):
+    greet_ = sdd_contract("greet", greet, directory=tmp_path)
 
-    assert greet_({"name": "Ada"}) == {"message": "Hello, Ada!"}
-    sdd_effects.verify()
+    assert greet_({"name": "Ada"}, directory=tmp_path) == {"message": "Hello, Ada!"}
 
 
 @pytest.mark.spec("FR-002")
-def test_a_blank_name_is_rejected(sdd_contract, sdd_effects):
-    greet_ = sdd_contract("greet", lambda name: greet(name, FakeEvents(sdd_effects)))
+def test_a_blank_name_is_rejected(sdd_contract, tmp_path):
+    greet_ = sdd_contract("greet", greet, directory=tmp_path)
 
     with greet_.raises("ERR-001"):
-        greet_({"name": "   "})
-    sdd_effects.verify()
+        greet_({"name": "   "}, directory=tmp_path)

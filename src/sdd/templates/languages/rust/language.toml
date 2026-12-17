@@ -16,8 +16,8 @@ extensions = ["rust-lang.rust-analyzer"]
 test = "cargo test"
 check = ["cargo fmt --check", "cargo clippy --all-targets -- -D warnings"]
 runtime_test = "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"
-# Build caches shared between test runs ({cache} is a per-language cache directory).
-env = { CARGO_TARGET_DIR = "{cache}/target" }
+# Each project builds in its own folder: projects that share one overwrite each other's programs.
+env = { CARGO_TARGET_DIR = "target" }
 
 [example]
 source = "src/greeting.rs"

@@ -2,6 +2,7 @@
 
 using System.Runtime.ExceptionServices;
 using NUnit.Framework;
+using NUnit.Framework.Internal;
 
 namespace Sdd;
 
@@ -17,9 +18,10 @@ namespace Sdd;
 ///         .Test("FR-001", PlaceOrderForInStockItems);
 /// }
 /// </code>
-/// `dotnet test` then runs one test per decision-table row, state, performance budget,
-/// authorization cell and registered test, then `sdd::coverage`, which prints the coverage
-/// report and fails when strict mode fails.
+/// `sdd test` then runs one test per decision-table row, state, performance budget,
+/// authorization cell and registered test, then `sdd::coverage`. The one that ends last prints the
+/// coverage report and fails when strict mode fails: that is `sdd::coverage`, unless NUnit runs the
+/// tests in parallel and starts it earlier.
 /// </summary>
 [TestFixture]
 public abstract class SpecFixture<TSelf> where TSelf : SpecFixture<TSelf>, new()
@@ -27,6 +29,7 @@ public abstract class SpecFixture<TSelf> where TSelf : SpecFixture<TSelf>, new()
     private const string ConfigurationTest = "sdd::configuration";
     private const string CoverageTest = "sdd::coverage";
     private const int CoverageCase = -2;
+    private static readonly HashSet<int> Ended = [];
     private static int _reported;
     private static readonly Lazy<(Suite? Suite, string? Error)> Session = new(Load);
 
@@ -60,7 +63,10 @@ public abstract class SpecFixture<TSelf> where TSelf : SpecFixture<TSelf>, new()
         }
         // Last, so it sees every outcome: strict mode is a verdict on the whole run, and a
         // failing test case is the only failure `dotnet test` counts in its summary.
-        yield return new TestCaseData(CoverageCase).SetName(CoverageTest);
+        // When the tests run in parallel, NUnit starts a case like this one after those.
+        var coverage = new TestCaseData(CoverageCase).SetName(CoverageTest);
+        coverage.Properties.Set(PropertyNames.ParallelScope, ParallelScope.None);
+        yield return coverage;
     }
 
     [TestCaseSource(nameof(SpecCases))]
@@ -72,16 +78,11 @@ public abstract class SpecFixture<TSelf> where TSelf : SpecFixture<TSelf>, new()
             Assert.Fail($"sdd: {error}");
             return;
         }
-        if (test == CoverageCase)
+        var (outcome, failure) = test == CoverageCase ? (Outcome.Passed, null) : suite.Run(suite.Cases[test]);
+        if (EndsLast(suite, test) && PrintCoverage(suite) is { StrictFailed: true })
         {
-            var report = PrintCoverage(suite);
-            if (report is { StrictFailed: true })
-            {
-                Assert.Fail("strict: some spec items are not covered by a passing test (see the sdd spec coverage report)");
-            }
-            return;
+            Assert.Fail("strict: some spec items are not covered by a passing test (see the sdd spec coverage report)");
         }
-        var (outcome, failure) = suite.Run(suite.Cases[test]);
         switch (outcome.Kind)
         {
             case OutcomeKind.Skipped:
@@ -96,7 +97,16 @@ public abstract class SpecFixture<TSelf> where TSelf : SpecFixture<TSelf>, new()
         }
     }
 
-    /// <summary>Prints the coverage report when `sdd::coverage` was filtered out of the run.</summary>
+    /// <summary>If all other test cases ended. NUnit does not always run `sdd::coverage` last.</summary>
+    private static bool EndsLast(Suite suite, int test)
+    {
+        lock (Ended)
+        {
+            return Ended.Add(test) && Ended.Count == suite.Cases.Count + 1;
+        }
+    }
+
+    /// <summary>Prints the coverage report when tests were filtered out of the run.</summary>
     [OneTimeTearDown]
     public void SpecCoverage()
     {

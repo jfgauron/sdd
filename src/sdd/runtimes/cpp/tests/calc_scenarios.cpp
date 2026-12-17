@@ -1,13 +1,24 @@
-// Runs the runner on tests/fixtures/calc.spec.yaml in one configuration (a "scenario"),
+// Runs the runner on tests/fixtures/calc.spec.yaml (or tests/fixtures/interfaces, for the
+// scenarios of the interface guard) in one configuration (a "scenario"),
 // then prints a summary of the report. GoogleTest runs once per process, so
 // runtime_tests.cpp starts this program once per scenario.
 //
 //   calc_scenarios <scenario> [GoogleTest flags or test selectors]
 
+#include <arpa/inet.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <map>
 #include <string>
+#include <thread>
 
 #include "sdd/sdd.hpp"
 
@@ -19,10 +30,20 @@ struct AddInput {
 };
 void to_json(sdd::json& j, const AddInput& in) { j = sdd::json{{"a", in.a}, {"b", in.b}}; }
 
-sdd::Result<long> add(long a, long b, const sdd::Effects* events, const std::string& role) {
+/// A new directory, removed at the end of the scope.
+struct TemporaryDirectory {
+  std::string path = std::filesystem::temp_directory_path() / "sdd-test-XXXXXX";
+  TemporaryDirectory() {
+    if (!mkdtemp(path.data())) throw std::runtime_error("cannot make a temporary directory");
+  }
+  ~TemporaryDirectory() { std::filesystem::remove_all(path); }
+};
+
+/// Writes added.log in `directory`, if there is one.
+sdd::Result<long> add(long a, long b, const std::string& directory, const std::string& role) {
   if (role != "user") return sdd::error("FORBIDDEN");
   if (a >= 1000 || b >= 1000) return sdd::error("TOO_BIG");
-  if (events) events->event("Added");
+  if (!directory.empty()) std::ofstream(directory + "/added.log") << "x";
   return a + b;
 }
 
@@ -44,7 +65,9 @@ struct Door {
   std::string state_of(const std::string& door) const { return door; }
 };
 
-sdd::Runner& base(sdd::Runner& r) { return r.specs({"tests/fixtures"}).strict(true).perf_runs(5); }
+sdd::Runner& base(sdd::Runner& r) {
+  return r.specs({"tests/fixtures/calc.spec.yaml"}).strict(true).perf_runs(5);
+}
 
 sdd::Runner& with_rule(sdd::Runner& r) {
   return r.rule("BR-001", [](const sdd::Row& row) -> sdd::Result<sdd::json> {
@@ -57,31 +80,31 @@ sdd::Runner& with_rule(sdd::Runner& r) {
 sdd::Runner& with_door(sdd::Runner& r) { return r.state_machine("door", Door{}); }
 
 sdd::Runner& with_perf(sdd::Runner& r) {
-  return r.performance("add", [] { return [] { (void)add(1, 2, nullptr, "user"); }; });
+  return r.performance("add", [] { return [] { (void)add(1, 2, "", "user"); }; });
+}
+
+using Directory = const std::string&;
+
+/// Calls `f(directory)` through the contract of add, in a new directory.
+long add_as(sdd::TestContext& ctx, const std::function<sdd::Result<long>(Directory)>& f) {
+  TemporaryDirectory directory;
+  return ctx.contract("add").directory(directory.path).call(AddInput{1, 2}, [&](const AddInput&) {
+    return f(directory.path);
+  });
 }
 
 sdd::Runner& with_authz(sdd::Runner& r) {
-  return r.authorization("add", [](const std::string& role, sdd::Effects& effects) {
-    auto result = add(1, 2, &effects, role);
-    return result ? sdd::Result<void>() : sdd::Result<void>(result.error());
+  return r.authorization("add", [](const std::string& role, sdd::TestContext& ctx) {
+    add_as(ctx, [&](Directory directory) { return add(1, 2, directory, role); });
   });
 }
 
-sdd::Runner& with_test(sdd::Runner& r) {
-  r.test("FR-001", "add_numbers", [](sdd::TestContext& ctx) {
-    sdd::Effects events = ctx.effects();
-    long sum = ctx.contract("add").call(
-        AddInput{1, 2}, [&](const AddInput& in) { return add(in.a, in.b, &events, "user"); });
-    EXPECT_EQ(sum, 3);
-    ctx.effects().verify();
-  });
-  // FR-002 declares no side_effects: nothing to verify.
-  return r.test("FR-002", "add_quietly", [](sdd::TestContext& ctx) {
-    long sum = ctx.contract("add").call(
-        AddInput{2, 2}, [](const AddInput& in) { return add(in.a, in.b, nullptr, "user"); });
-    EXPECT_EQ(sum, 4);
-  });
+void adds(sdd::TestContext& ctx) {
+  long sum = add_as(ctx, [](Directory directory) { return add(1, 2, directory, "user"); });
+  EXPECT_EQ(sum, 3);
 }
+
+sdd::Runner& with_test(sdd::Runner& r) { return r.test("FR-001", "add_numbers", adds); }
 
 // Everything but the parts named in `without`.
 sdd::Runner& complete(sdd::Runner& r, const std::string& without = "") {
@@ -94,13 +117,87 @@ sdd::Runner& complete(sdd::Runner& r, const std::string& without = "") {
   return r;
 }
 
-// FR-001 tests that do not call verify(): `added` events, then `then(ctx)`.
-sdd::Runner& unverified(sdd::Runner& r, int added,
-                        std::function<void(sdd::TestContext&)> then = nullptr) {
-  return complete(r, "test").test("FR-001", "add", [added, then](sdd::TestContext& ctx) {
-    for (int i = 0; i < added; ++i) ctx.effects().event("Added");
-    if (then) then(ctx);
+/// Everything, with this test of FR-001.
+sdd::Runner& with_add(sdd::Runner& r, sdd::TestFn test) {
+  return complete(r, "test").test("FR-001", "add", std::move(test));
+}
+
+/// Adds, when two processes are in this function at the same time.
+sdd::Result<long> add_together(std::atomic<int>& inside, Directory directory) {
+  ++inside;
+  for (int i = 0; i < 2000 && inside < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  if (inside < 2) return sdd::error("", "nobody else is here");
+  return add(1, 2, directory, "user");
+}
+
+// --- interfaces: a command, an event and a file ---
+
+const char* const HERE = "tests/fixtures/interfaces";
+
+sdd::Runner& tool(sdd::Runner& r) { return r.specs({HERE}).strict(true); }
+
+sdd::Runner& with_greetings(sdd::Runner& r) {
+  return r.rule("BR-001", [](const sdd::Row& row) {
+    auto greet = sdd::context().interface("greet").directory(HERE);
+    std::string out = greet.use({{"name", row.get<std::string>("name")}}).expect(0).text("stdout");
+    return sdd::json{{"printed", out.substr(0, out.find('\n'))}};
   });
+}
+
+sdd::Runner& with_roles(sdd::Runner& r) {
+  return r.authorization("greet", [](const std::string& role, sdd::TestContext& ctx) {
+    auto greet = ctx.interface("greet").directory(HERE).environment("ROLE", role);
+    return greet.use({{"name", "Ada"}}).result();
+  });
+}
+
+void greets(sdd::TestContext& ctx) {
+  auto greet = ctx.interface("greet").directory(HERE);
+  auto seen = greet.use({{"name", "Ada"}, {"environment", {{"GREETING", "Hi"}}}}).expect(0);
+  EXPECT_EQ(seen.text("stdout"), "Hi, Ada!\n");
+  greet.use({{"name", "bad"}}).expect("ERR-001");
+  greet.use().expect("2");
+  greet.use({}).expect(2);
+}
+
+/// Keeps a log if `log` is set, in the new directory that sdd makes for the test.
+sdd::Answer log_greeting(sdd::TestContext& ctx, const std::string& log) {
+  return ctx.interface("greet").use({{"name", "Ada"}, {"environment", {{"LOG", log}}}});
+}
+
+void takes_words(sdd::TestContext& ctx) {
+  TemporaryDirectory temporary;
+  const std::string& dir = temporary.path;
+  auto said = ctx.interface("word_said")
+                  .directory(dir)
+                  .receive([&](const sdd::Delivery& d) -> sdd::Result<void> {
+                    const sdd::json& word = d.payload.at("word");
+                    if (!word.is_string() || word == "bad") return sdd::error("BAD_WORD");
+                    std::ofstream(dir + "/words.json") << sdd::json::array({word});
+                    return {};
+                  });
+  said.use({{"payload", {{"word", "hi"}}}}).expect("accepted");
+  said.use({{"payload", {{"word", "bad"}}}}).expect("ERR-001");
+  said.use({{"payload", {{"word", 3}}}}).expect("ERR-001");
+  ctx.interface("word_list").directory(dir).use().expect("written");
+}
+
+/// Sends `POST /charges` to "http://127.0.0.1:port"; returns the first line of the answer.
+std::string charge(const std::string& url) {
+  sockaddr_in address{};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(std::stoi(url.substr(url.rfind(':') + 1)));
+  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int server = socket(AF_INET, SOCK_STREAM, 0);
+  if (connect(server, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) return url;
+  std::string request = "POST /charges HTTP/1.0\r\nContent-Length: 12\r\n\r\n{\"cents\": 5}";
+  if (write(server, request.data(), request.size()) < 0) return "cannot write";
+  char answer[4096] = "";
+  if (read(server, answer, sizeof answer - 1) < 0) return "cannot read";
+  close(server);
+  return std::string(answer).substr(0, std::string(answer).find('\r'));
 }
 
 void configure(sdd::Runner& r, const std::string& scenario) {
@@ -120,39 +217,57 @@ void configure(sdd::Runner& r, const std::string& scenario) {
   } else if (scenario == "forbidden_transition_accepted") {
     complete(r, "door").state_machine("door", Door{true});
   } else if (scenario == "undeclared_side_effect") {
-    complete(r, "test").test("FR-001", "add", [](sdd::TestContext& ctx) {
-      ctx.effects().event("Added");
-      ctx.effects().event("Oops");
-      ctx.effects().verify();
-    });
-  } else if (scenario == "unverified_matching") {
-    unverified(r, 1);
-  } else if (scenario == "unverified_mismatch") {
-    unverified(r, 2);
-  } else if (scenario == "unverified_missing") {
-    unverified(r, 0, [](sdd::TestContext& ctx) { ctx.effects().event("Oops"); });
-  } else if (scenario == "assert_none_replaces_the_check") {
-    unverified(r, 0, [](sdd::TestContext& ctx) {
-      ctx.effects().assert_none();
-      ctx.effects().clear();
-    });
-  } else if (scenario == "own_failure_is_kept") {
-    unverified(r, 2, [](sdd::TestContext&) { EXPECT_EQ(1, 2) << "own failure"; });
-  } else if (scenario == "unspecified_side_effects_are_not_checked") {
-    complete(r, "test").test("FR-002", "add_quietly",
-                             [](sdd::TestContext& ctx) { ctx.effects().event("Whatever"); });
-  } else if (scenario == "contract_input_is_validated") {
-    complete(r, "test").test("FR-001", "add", [](sdd::TestContext& ctx) {
-      ctx.contract("add").call(sdd::json{{"a", 1}, {"b", "2"}}, [](const sdd::json&) { return 3; });
-    });
-  } else if (scenario == "undeclared_error") {
-    complete(r, "test").test("FR-001", "add", [](sdd::TestContext& ctx) {
-      ctx.contract("add").call(AddInput{1, 2}, [](const AddInput&) -> sdd::Result<long> {
-        return sdd::error("UNUSED");
+    with_add(r, [](sdd::TestContext& ctx) {
+      add_as(ctx, [](Directory directory) {
+        std::ofstream(directory + "/oops") << "x";
+        return add(1, 2, directory, "user");
       });
     });
+  } else if (scenario == "side_effect_that_does_not_happen") {
+    with_add(r, [](sdd::TestContext& ctx) { add_as(ctx, [](Directory) { return 3; }); });
+  } else if (scenario == "side_effect_before_an_exception") {
+    with_add(r, [](sdd::TestContext& ctx) {
+      adds(ctx);
+      EXPECT_THROW(add_as(ctx,
+                          [](Directory directory) -> sdd::Result<long> {
+                            std::ofstream(directory + "/oops") << "x";
+                            throw std::runtime_error("boom");
+                          }),
+                   std::runtime_error);
+      adds(ctx);
+    });
+  } else if (scenario == "own_failure_is_kept") {
+    with_add(r, [](sdd::TestContext& ctx) {
+      add_as(ctx, [](Directory) { return 3; });
+      EXPECT_EQ(1, 2) << "own failure";
+    });
+  } else if (scenario == "together") {
+    void* memory = mmap(nullptr, sizeof(std::atomic<int>), PROT_READ | PROT_WRITE,
+                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    auto* inside = new (memory) std::atomic<int>(0);
+    complete(r);
+    for (int i = 0; i < 2; ++i) {
+      r.test("FR-001", "together_" + std::to_string(i), [inside](sdd::TestContext& ctx) {
+        add_as(ctx, [&](Directory directory) { return add_together(*inside, directory); });
+      });
+    }
+    for (int i = 0; i < 8; ++i) r.test("FR-001", "more_" + std::to_string(i), adds);
+  } else if (scenario == "crash") {
+    with_add(r, [](sdd::TestContext&) { std::raise(SIGKILL); });
+  } else if (scenario == "contract_input_is_validated") {
+    with_add(r, [](sdd::TestContext& ctx) {
+      ctx.contract("add").call(sdd::json{{"a", 1}, {"b", "2"}}, [](const sdd::json&) { return 3; });
+    });
+  } else if (scenario == "contract_output_is_validated") {
+    with_add(r, [](sdd::TestContext& ctx) {
+      ctx.contract("add").call(AddInput{1, 2}, [](const AddInput&) { return std::string("3"); });
+    });
+  } else if (scenario == "undeclared_error") {
+    with_add(r, [](sdd::TestContext& ctx) {
+      add_as(ctx, [](Directory) { return sdd::error("UNUSED"); });
+    });
   } else if (scenario == "thrown_coded_error") {
-    complete(r, "test").test("FR-001", "add", [](sdd::TestContext& ctx) {
+    with_add(r, [](sdd::TestContext& ctx) {
       ctx.contract("add").expect_error("ERR-001", AddInput{1000, 1}, [](const AddInput&) -> long {
         throw sdd::CodedError("TOO_BIG", "too big");
       });
@@ -160,23 +275,26 @@ void configure(sdd::Runner& r, const std::string& scenario) {
                                [](const AddInput&) -> long { throw sdd::CodedError("TOO_BIG"); });
     });
   } else if (scenario == "expected_error_helper") {
-    complete(r, "test").test("FR-001", "add", [](sdd::TestContext& ctx) {
+    with_add(r, [](sdd::TestContext& ctx) {
       auto guard = ctx.contract("add");
-      guard.expect_error("ERR-001", AddInput{1000, 1},
-                         [](const AddInput& in) { return add(in.a, in.b, nullptr, "user"); });
-      guard.expect_error("ERR-001", AddInput{1, 1},
-                         [](const AddInput& in) { return add(in.a, in.b, nullptr, "user"); });
+      auto call = [](const AddInput& in) { return add(in.a, in.b, "", "user"); };
+      guard.expect_error("ERR-001", AddInput{1000, 1}, call);
+      guard.expect_error("ERR-001", AddInput{1, 1}, call);
     });
   } else if (scenario == "forbidden_role_that_gets_through") {
-    complete(r, "authz").authorization("add", [](const std::string&, sdd::Effects& effects) {
-      auto result = add(1, 2, &effects, "user");
-      return result ? sdd::Result<void>() : sdd::Result<void>(result.error());
+    complete(r, "authz").authorization("add", [](const std::string&, sdd::TestContext& ctx) {
+      adds(ctx);
     });
   } else if (scenario == "refused_call_with_side_effects") {
-    complete(r, "authz").authorization("add", [](const std::string& role, sdd::Effects& effects) {
-      effects.event("Audit");
-      auto result = add(1, 2, nullptr, role);
-      return result ? sdd::Result<void>() : sdd::Result<void>(result.error());
+    complete(r, "authz").authorization("add", [](const std::string& role, sdd::TestContext& ctx) {
+      add_as(ctx, [&](Directory directory) {
+        std::ofstream(directory + "/audit") << "x";
+        return add(1, 2, directory, role);
+      });
+    });
+  } else if (scenario == "refused_call_that_nobody_saw") {
+    complete(r, "authz").authorization("add", [](const std::string& role, sdd::TestContext&) {
+      return add(1, 2, "", role);
     });
   } else if (scenario == "unknown_test_id") {
     base(r).test("FR-042", "nope", [](sdd::TestContext&) {});
@@ -186,6 +304,72 @@ void configure(sdd::Runner& r, const std::string& scenario) {
     complete(r, "test");
   } else if (scenario == "missing_binding") {
     complete(r, "door");
+  } else if (scenario == "interfaces") {
+    with_greetings(with_roles(tool(r)))
+        .test("FR-001", "greets", greets)
+        .test("FR-002", "takes_words", takes_words)
+        .test("FR-003", "logs", [](sdd::TestContext& ctx) { log_greeting(ctx, "1").expect(0); });
+  } else if (scenario == "missing_file") {
+    tool(r).test("FR-003", "logs", [](sdd::TestContext& ctx) { log_greeting(ctx, "").expect(0); });
+  } else if (scenario == "unchecked_answer") {
+    tool(r).test("FR-003", "logs", [](sdd::TestContext& ctx) { log_greeting(ctx, "1"); });
+  } else if (scenario == "unknown_service") {
+    tool(r).test("FR-001", "broken",
+                 [](sdd::TestContext& ctx) { ctx.service("printer").address(); });
+  } else if (scenario == "service") {
+    tool(r).test("FR-001", "charges", [](sdd::TestContext& ctx) {
+      auto billing = ctx.service("billing");
+      EXPECT_TRUE(billing.received().empty());
+      const std::string url = billing.address();
+      billing.answer("charge", {{"status", 402}});
+      EXPECT_EQ(charge(url).substr(8), " 402 Payment Required");
+      billing.answer("charge", sdd::json::array({{{"status", 409}}, {{"status", 201}}}));
+      EXPECT_EQ(charge(url).substr(8), " 409 Conflict");
+      EXPECT_EQ(charge(url).substr(8), " 201 Created");
+      auto received = billing.received();
+      ASSERT_EQ(received.size(), 3u);
+      EXPECT_EQ(received[0].operation, "charge");
+      EXPECT_EQ(received[0].request, "POST /charges");
+      EXPECT_EQ(received[0].body, sdd::json({{"cents", 5}})) << received[0].body;
+    });
+  } else if (scenario == "guard_failure_in_authorization") {
+    r.ir_json(R"({"sdd_ir": 4, "specs": [{"source": "x", "spec": {"feature": "x", "title": "X",
+      "contracts": {"go": {"kind": "cli", "mode": "exchange", "outcomes": ["0"], "roles": true}},
+      "security": {"authz": {"guest": []}, "denied_error": null}}}]})")
+        .authorization("go", [](const std::string&, sdd::TestContext& ctx) {
+          return ctx.interface("go").receive([](const sdd::Delivery&) {}).use().result();
+        });
+  } else if (scenario == "unseen_outcomes") {
+    with_roles(tool(r))
+        .test("FR-001", "around", [](sdd::TestContext&) {})
+        .test("FR-002", "fails", [](sdd::TestContext& ctx) {
+          ctx.interface("greet").directory(HERE).use().expect(0);
+        });
+  } else if (scenario == "undeclared_outcome") {
+    tool(r).test("FR-001", "broken", [](sdd::TestContext& ctx) {
+      ctx.interface("greet").directory(HERE).use({{"name", "crash"}});
+    });
+  } else if (scenario == "swallowed_problem") {
+    tool(r).test("FR-001", "broken", [](sdd::TestContext& ctx) {
+      EXPECT_THROW(ctx.interface("greet").use({{"name", "crash"}}), sdd::Failure);
+    });
+  } else if (scenario == "outcome_not_as_declared") {
+    tool(r).test("FR-001", "broken", [](sdd::TestContext& ctx) {
+      ctx.interface("greet").use({{"name", "Ada"}, {"environment", {{"GREETING", "hi"}}}});
+    });
+  } else if (scenario == "interface_as_a_function") {
+    tool(r).test("FR-001", "broken", [](sdd::TestContext& ctx) { ctx.contract("greet"); });
+  } else if (scenario == "no_receiver") {
+    tool(r).test("FR-001", "broken",
+                 [](sdd::TestContext& ctx) { ctx.interface("word_said").use(); });
+  } else if (scenario == "receiver_that_crashes") {
+    tool(r).test("FR-002", "broken", [](sdd::TestContext& ctx) {
+      ctx.interface("word_said")
+          .receive([](const sdd::Delivery&) { throw std::runtime_error("boom"); })
+          .use({{"payload", {{"word", "hi"}}}});
+    });
+  } else if (scenario == "function_as_an_interface") {
+    base(r).test("FR-001", "broken", [](sdd::TestContext& ctx) { ctx.interface("add"); });
   } else {
     std::cerr << "unknown scenario " << scenario << "\n";
     std::exit(3);

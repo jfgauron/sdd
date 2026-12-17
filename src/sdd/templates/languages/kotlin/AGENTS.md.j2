@@ -5,5 +5,5 @@ This project uses spec-driven development. The specs in `spec/*.spec.yaml` are t
 1. Run `sdd guide` and follow it.
 2. Change the spec before changing behaviour, then run `sdd validate spec`.
 3. For a task about one item, work from `sdd context spec/<file> <ID>` instead of whole specs.
-4. Every requirement needs a test registered in `src/test/kotlin/{{ package }}/SpecTest.kt` with `.test("FR-xxx", ...)`. Run `{{ test_command }}`; it must pass.
+4. Every requirement needs a test registered in `src/test/kotlin/{{ package }}/SpecTest.kt` with `.test("FR-xxx", ...)`. Run `mvn test`; it must pass.
 5. Never edit generated files (`docs/spec/`, `.sdd/`) or the vendored framework (`{{ vendor_dir }}/`).

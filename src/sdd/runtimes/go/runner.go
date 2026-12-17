@@ -14,13 +14,15 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 // TestFunc is a registered requirement test. Return an error (or call ctx.T().Fatal)
-// to fail it. If it passes without calling ctx.Effects().Verify() or AssertNone(), the
-// recording is checked against each of its requirements that declares side_effects.
+// to fail it. When it passes, sdd compares what left the program with the side_effects of its
+// requirements, and requires that each answer of an interface was checked with Expect.
+// ctx.Parallel() lets it run beside other tests.
 type TestFunc func(ctx *Context) error
 
 // Row is one decision-table row's inputs.
@@ -77,32 +79,82 @@ func (r *Row) Bool(name string) bool {
 	return v
 }
 
-// Context is what a registered test gets: the effects recorder and contract guards.
+// Context is what a test gets: guards of contracts, and the services of tests/wiring.yaml.
 type Context struct {
-	index   *index
-	effects *Effects
 	feature int
 	t       *testing.T
+	runner  *Runner
+	talk    *talk
 }
 
-// Effects is the test's side-effect recorder (hand it to your test doubles).
-func (c *Context) Effects() *Effects { return c.effects }
+// Service is a service of tests/wiring.yaml: its address, what it answers and what it got.
+func (c *Context) Service(name string) *Service { return &Service{name, c.talk} }
 
 // T is the test's *testing.T (nil when the runner is used through Execute).
 func (c *Context) T() *testing.T { return c.t }
 
+// Parallel lets the test run beside other tests that call it, if it is of a command or a server.
+// A test of a function runs alone: from outside, nobody can tell two tests of one process apart.
+func (c *Context) Parallel() {
+	if c.t == nil || len(c.talk.requirements) == 0 {
+		return
+	}
+	for _, requirement := range c.talk.requirements {
+		feature, name, _ := strings.Cut(requirement, ":")
+		for _, entry := range c.runner.index.specs {
+			if entry.Spec.Feature != feature {
+				continue
+			}
+			contract := entry.Spec.Requirements.Values[name].Contract
+			switch entry.Spec.Contracts.Values[contract].Kind {
+			case "cli", "http", "graphql", "grpc":
+			default:
+				return
+			}
+		}
+	}
+	c.t.Parallel()
+}
+
 // Contract is a guard enforcing contract name ("place_order" or "feature:place_order").
 // It panics (failing the test) if there is no such contract.
 func (c *Context) Contract(name string) *Contract {
-	spec, id, err := c.index.resolveIn(name, "contracts", c.feature)
+	idx := c.runner.index
+	spec, id, err := idx.resolveIn(name, "contracts", c.feature)
 	if err != nil {
 		panic(err.Error())
 	}
-	guard, err := newContract(c.index.specs[spec].Spec, id)
+	s := idx.specs[spec].Spec
+	guard, err := newContract(s, id, c.recorder(s.Feature, id), c.talk)
 	if err != nil {
 		panic(err.Error())
 	}
 	return guard
+}
+
+// Interface is a guard that uses a command, a server, an event or a file as its user does.
+// It panics (failing the test) if there is no such contract.
+func (c *Context) Interface(name string, at At) *Interface {
+	idx := c.runner.index
+	si, id, err := idx.resolveIn(name, "contracts", c.feature)
+	if err != nil {
+		panic(err.Error())
+	}
+	spec := idx.specs[si].Spec
+	contract := spec.Contracts.Values[id]
+	if contract.Mode == "call" {
+		panic(fmt.Sprintf("contract `%s` is a function: use Contract(%q)", id, id))
+	}
+	return &Interface{name: id, contract: contract, spec: spec, at: at,
+		used: c.recorder(spec.Feature, id), talk: c.talk}
+}
+
+func (c *Context) recorder(feature, contract string) func(string) {
+	return func(outcome string) {
+		c.runner.lock.Lock()
+		defer c.runner.lock.Unlock()
+		c.runner.uses[use{c.talk.test, feature, contract, outcome}] = true
+	}
 }
 
 // Outcome statuses.
@@ -111,6 +163,9 @@ const (
 	Failed  = "failed"
 	Skipped = "skipped"
 	Missing = "missing"
+	// Unproven: the tests of a requirement pass, but none used its contract through sdd, or
+	// nobody saw its side effects.
+	Unproven = "unproven"
 )
 
 // Outcome is the result of one test: Passed, Failed or Skipped, with a message.
@@ -123,7 +178,7 @@ type Outcome struct {
 type CoverageLine struct {
 	Feature string
 	Item    string
-	Status  string // passed, failed, skipped or missing
+	Status  string // passed, failed, skipped, missing or unproven
 	Detail  string
 }
 
@@ -171,8 +226,25 @@ type Runner struct {
 	rules         []named[func(*Row) (any, error)]
 	states        []named[StateMachine]
 	performance   []named[func() func()]
-	authorization []named[func(string, *Effects) error]
+	authorization []named[func(string, *Context) error]
 	tests         []registered
+	index         *index
+	current       *Context // that of the running binding
+
+	lock     sync.Mutex // tests can run at the same time
+	uses     map[use]bool
+	proven   map[proof]bool
+	unproven map[proof]string // why
+}
+
+// proof is a requirement (feature:FR-001) that the test called test shows.
+type proof struct {
+	test, requirement string
+}
+
+// use is one use of a contract by the test called test (outcome is "" for a function).
+type use struct {
+	test, feature, contract, outcome string
 }
 
 // New returns a runner reading the specs in "spec".
@@ -228,11 +300,19 @@ func (r *Runner) Performance(contract string, factory func() func()) *Runner {
 	return r
 }
 
-// Authorization binds the authorization matrix for a contract: f(role, effects) calls
-// it as role with otherwise valid inputs. Wire effects into your test doubles: a
-// refused call must leave it empty.
-func (r *Runner) Authorization(contract string, f func(role string, effects *Effects) error) *Runner {
-	r.authorization = append(r.authorization, named[func(string, *Effects) error]{contract, f})
+// Context is what a test gets, for the bindings of a rule, which get none.
+func (r *Runner) Context() *Context {
+	if r.current == nil {
+		panic("Context: use it inside a binding, when the runner runs")
+	}
+	return r.current
+}
+
+// Authorization binds the authorization matrix for a contract: f(role, ctx) uses
+// it as role, with otherwise valid inputs. Use the contract through ctx: a refused call must
+// have no side effects.
+func (r *Runner) Authorization(contract string, f func(role string, ctx *Context) error) *Runner {
+	r.authorization = append(r.authorization, named[func(string, *Context) error]{contract, f})
 	return r
 }
 
@@ -247,7 +327,7 @@ func (r *Runner) TestFor(ids []string, name string, f TestFunc) *Runner {
 	return r
 }
 
-// coverageKey is (feature, kind, name); kind is requirement | rule | state | performance | authorization.
+// coverageKey is (feature, kind, name); kind is requirement | outcome | rule | state | performance | authorization.
 type coverageKey struct {
 	feature, kind, name string
 }
@@ -255,8 +335,11 @@ type coverageKey struct {
 type trial struct {
 	name string
 	keys []coverageKey
-	body func(t *testing.T) error // nil: skipped with `skip`
+	body func(ctx *Context) error // nil: skipped with `skip`
 	skip string
+
+	feature      int // a spec index, or -1
+	requirements []string
 }
 
 type plan struct {
@@ -274,38 +357,85 @@ func (r *Runner) Run(t *testing.T) *Report {
 		return nil
 	}
 	outcomes := map[string]Outcome{}
-	for _, tr := range p.trials {
-		tr := tr
-		if tr.body == nil {
-			outcomes[tr.name] = Outcome{Skipped, tr.skip}
-		}
-		t.Run(tr.name, func(st *testing.T) {
-			if tr.body == nil {
-				st.Skip(tr.skip)
-				return
-			}
-			var err error
-			defer func() {
-				switch {
-				case err != nil:
-					outcomes[tr.name] = Outcome{Failed, err.Error()}
-					st.Error(err.Error())
-				case st.Skipped():
-					outcomes[tr.name] = Outcome{Skipped, "skipped"}
-				case st.Failed():
-					outcomes[tr.name] = Outcome{Failed, "failed"}
-				default:
-					outcomes[tr.name] = Outcome{Passed, ""}
-				}
-			}()
-			err = protect(func() error { return tr.body(st) })
-		})
+	done := func(name string, o Outcome) {
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		outcomes[name] = o
 	}
+	// The group ends when all its tests ended, also those that run in parallel.
+	t.Run("sdd", func(t *testing.T) {
+		for _, tr := range p.trials {
+			tr := tr
+			t.Run(tr.name, func(st *testing.T) {
+				if tr.body == nil {
+					done(tr.name, Outcome{Skipped, tr.skip})
+					st.Skip(tr.skip)
+					return
+				}
+				var err error
+				defer func() {
+					switch {
+					case err != nil:
+						done(tr.name, Outcome{Failed, err.Error()})
+						st.Error(err.Error())
+					case st.Skipped():
+						done(tr.name, Outcome{Skipped, "skipped"})
+					case st.Failed():
+						done(tr.name, Outcome{Failed, "failed"})
+					default:
+						done(tr.name, Outcome{Passed, ""})
+					}
+				}()
+				err = r.try(tr, st)
+			})
+		}
+	})
 	report := r.finish(p, outcomes, os.Stdout)
 	if report.StrictFailed {
 		t.Error("sdd strict: some spec items are not covered by a passing test (see the coverage report)")
 	}
 	return report
+}
+
+// try runs one test, then asks sdd what it saw.
+func (r *Runner) try(tr trial, t *testing.T) (err error) {
+	ctx := &Context{feature: tr.feature, t: t, runner: r, talk: &talk{
+		test: tr.name, specs: r.absoluteSpecs(), requirements: tr.requirements,
+	}}
+	r.current = ctx
+	defer func() { // also after t.FailNow
+		found, problem := ctx.talk.finish()
+		if err != nil || t != nil && (t.Failed() || t.Skipped()) {
+			return // the test keeps its own outcome
+		}
+		if problem != nil {
+			err = problem
+			return
+		}
+		r.lock.Lock()
+		defer r.lock.Unlock()
+		for _, requirement := range found.Proven {
+			r.proven[proof{tr.name, requirement}] = true
+		}
+		for requirement, why := range found.Unproven {
+			r.unproven[proof{tr.name, requirement}] = why
+		}
+		if problems := append(found.Problems, ctx.talk.unseen()...); len(problems) > 0 {
+			err = failf("%s", strings.Join(problems, "\n"))
+		}
+	}()
+	return protect(func() error { return tr.body(ctx) })
+}
+
+func (r *Runner) absoluteSpecs() []string {
+	var paths []string
+	for _, path := range r.specPaths {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(moduleRoot(), path)
+		}
+		paths = append(paths, path)
+	}
+	return paths
 }
 
 // Execute runs the spec tests without the testing package and returns the report (an
@@ -331,7 +461,7 @@ func (r *Runner) Execute(opts Options) (*Report, error) {
 		if skipped {
 			continue
 		}
-		if err := protect(func() error { return tr.body(nil) }); err != nil {
+		if err := r.try(tr, nil); err != nil {
 			outcomes[tr.name] = Outcome{Failed, err.Error()}
 		} else {
 			outcomes[tr.name] = Outcome{Passed, ""}
@@ -365,7 +495,7 @@ func (r *Runner) finish(p *plan, outcomes map[string]Outcome, out io.Writer) *Re
 			report.TestsFailed = true
 		}
 	}
-	report.Coverage = coverage(p, outcomes)
+	report.Coverage = r.coverage(p, outcomes)
 	uncovered := false
 	for _, line := range report.Coverage {
 		uncovered = uncovered || line.Status != Passed
@@ -389,6 +519,8 @@ func (r *Runner) build() (*plan, error) {
 			"use the sdd CLI that matches this runtime", ir.SddIR, IRVersion)
 	}
 	idx := &index{specs: ir.Specs}
+	r.index, r.uses = idx, map[use]bool{}
+	r.proven, r.unproven = map[proof]bool{}, map[proof]string{}
 	var problems []string
 
 	type at struct {
@@ -419,7 +551,7 @@ func (r *Runner) build() (*plan, error) {
 			perf[at{i, id}] = b.f
 		}
 	}
-	authz := map[at]func(string, *Effects) error{}
+	authz := map[at]func(string, *Context) error{}
 	for _, b := range r.authorization {
 		if i, id, err := idx.resolveIn(b.name, "contracts", -1); err != nil {
 			problems = append(problems, fmt.Sprintf(".Authorization(%q): %v", b.name, err))
@@ -436,13 +568,13 @@ func (r *Runner) build() (*plan, error) {
 			binding := rules[at{si, ruleID}]
 			for row := 1; row <= len(spec.Rules.Values[ruleID].DecisionTable); row++ {
 				tr := trial{
-					name: fmt.Sprintf("%s::%s[%d]", feature, ruleID, row),
+					feature: si, name: fmt.Sprintf("%s::%s[%d]", feature, ruleID, row),
 					keys: []coverageKey{{feature, "rule", ruleID}},
 					skip: missingBinding("Rule", ruleID),
 				}
 				if binding != nil {
 					ruleID, row := ruleID, row
-					tr.body = func(*testing.T) error { return checkRuleRow(spec, ruleID, row, binding) }
+					tr.body = func(ctx *Context) error { return checkRuleRow(spec, ruleID, row, binding) }
 				}
 				trials = append(trials, tr)
 			}
@@ -452,13 +584,13 @@ func (r *Runner) build() (*plan, error) {
 			sm := spec.States.Values[machine]
 			for _, source := range sm.Transitions.Keys {
 				tr := trial{
-					name: fmt.Sprintf("%s::%s[%s]", feature, machine, source),
+					feature: si, name: fmt.Sprintf("%s::%s[%s]", feature, machine, source),
 					keys: []coverageKey{{feature, "state", machine}},
 					skip: missingBinding("StateMachine", machine),
 				}
 				if binding != nil {
 					machine, source := machine, source
-					tr.body = func(*testing.T) error { return checkState(binding, machine, sm, source) }
+					tr.body = func(ctx *Context) error { return checkState(binding, machine, sm, source) }
 				}
 				trials = append(trials, tr)
 			}
@@ -467,7 +599,7 @@ func (r *Runner) build() (*plan, error) {
 			budget := spec.Performance.Values[contract]
 			latency := budget.P50Ms != nil || budget.P95Ms != nil || budget.P99Ms != nil
 			tr := trial{
-				name: fmt.Sprintf("%s::%s[performance]", feature, contract),
+				feature: si, name: fmt.Sprintf("%s::%s[performance]", feature, contract),
 				keys: []coverageKey{{feature, "performance", contract}},
 				skip: missingBinding("Performance", contract),
 			}
@@ -476,22 +608,27 @@ func (r *Runner) build() (*plan, error) {
 			}
 			if f := perf[at{si, contract}]; f != nil && latency {
 				contract, runs := contract, r.perfRuns
-				tr.body = func(*testing.T) error { return checkPerformance(contract, budget, f, runs) }
+				tr.body = func(ctx *Context) error { return checkPerformance(contract, budget, f, runs) }
 			}
 			trials = append(trials, tr)
 		}
 		if spec.Security.Authz.Len() > 0 {
 			for _, contract := range spec.Contracts.Keys {
+				if !spec.Contracts.Values[contract].Roles {
+					continue
+				}
 				binding := authz[at{si, contract}]
 				for _, role := range spec.Security.Authz.Keys {
 					tr := trial{
-						name: fmt.Sprintf("%s::%s[as-%s]", feature, contract, role),
+						feature: si, name: fmt.Sprintf("%s::%s[as-%s]", feature, contract, role),
 						keys: []coverageKey{{feature, "authorization", contract}},
 						skip: missingBinding("Authorization", contract),
 					}
 					if binding != nil {
 						contract, role := contract, role
-						tr.body = func(*testing.T) error { return checkAuthorization(spec, contract, role, binding) }
+						tr.body = func(ctx *Context) error {
+							return checkAuthorization(spec, contract, role, binding, ctx)
+						}
 					}
 					trials = append(trials, tr)
 				}
@@ -518,36 +655,8 @@ func (r *Runner) build() (*plan, error) {
 				requirements = append(requirements, spec.Feature+":"+item)
 			}
 		}
-		def := ""
-		if len(requirements) == 1 {
-			def = requirements[0]
-		}
-		f, feature := reg.f, feature
 		trials = append(trials, trial{
-			name: reg.name,
-			keys: keys,
-			body: func(t *testing.T) error {
-				resolve := func(req string) (string, *SideEffects, error) {
-					si, id, err := idx.resolveIn(req, "requirements", -1)
-					if err != nil {
-						return "", nil, err
-					}
-					return id, idx.specs[si].Spec.Requirements.Values[id].SideEffects, nil
-				}
-				ctx := &Context{
-					index:   idx,
-					effects: &Effects{resolve: resolve, def: def},
-					feature: feature,
-					t:       t,
-				}
-				if err := f(ctx); err != nil {
-					return err
-				}
-				if t != nil && (t.Failed() || t.Skipped()) {
-					return nil // the test keeps its own outcome
-				}
-				return ctx.effects.autoVerify(requirements)
-			},
+			name: reg.name, keys: keys, body: reg.f, feature: feature, requirements: requirements,
 		})
 	}
 
@@ -580,6 +689,11 @@ func coverageKeys(idx *index) []coverageKey {
 		for _, k := range s.Requirements.Keys {
 			keys = append(keys, coverageKey{s.Feature, "requirement", k})
 		}
+		for _, k := range s.Contracts.Keys {
+			for _, outcome := range s.Contracts.Values[k].Outcomes {
+				keys = append(keys, coverageKey{s.Feature, "outcome", k + "." + outcome})
+			}
+		}
 		for _, k := range s.Rules.Keys {
 			keys = append(keys, coverageKey{s.Feature, "rule", k})
 		}
@@ -591,7 +705,9 @@ func coverageKeys(idx *index) []coverageKey {
 		}
 		if s.Security.Authz.Len() > 0 {
 			for _, k := range s.Contracts.Keys {
-				keys = append(keys, coverageKey{s.Feature, "authorization", k})
+				if s.Contracts.Values[k].Roles {
+					keys = append(keys, coverageKey{s.Feature, "authorization", k})
+				}
 			}
 		}
 	}
@@ -609,6 +725,9 @@ func label(idx *index, key coverageKey) string {
 	switch key.kind {
 	case "requirement":
 		return key.name + " " + spec.Requirements.Values[key.name].Title
+	case "outcome":
+		contract, outcome, _ := strings.Cut(key.name, ".")
+		return fmt.Sprintf("outcome %s of `%s`", outcome, contract)
 	case "rule":
 		return key.name + " " + spec.Rules.Values[key.name].Title
 	case "state":
@@ -623,6 +742,8 @@ func hint(key coverageKey) string {
 	switch key.kind {
 	case "requirement":
 		return fmt.Sprintf("no test registered with .Test(%q, ...)", key.name)
+	case "outcome":
+		return "no passing test saw it"
 	case "rule":
 		return missingBinding("Rule", key.name)
 	case "state":
@@ -633,10 +754,73 @@ func hint(key coverageKey) string {
 	return missingBinding("Performance", key.name)
 }
 
-func coverage(p *plan, outcomes map[string]Outcome) []CoverageLine {
+// unusedContract is the contract of a requirement when none of its passing tests used it.
+func unusedContract(p *plan, outcomes map[string]Outcome, uses map[use]bool, key coverageKey) string {
+	if key.kind != "requirement" {
+		return ""
+	}
+	contract := ""
+	for _, e := range p.index.specs {
+		if e.Spec.Feature == key.feature {
+			contract = e.Spec.Requirements.Values[key.name].Contract
+		}
+	}
+	for _, tr := range p.trials {
+		if outcomes[tr.name].Status != Passed || !contains(tr.keys, key) {
+			continue
+		}
+		for u := range uses {
+			if u.test == tr.name && u.feature == key.feature && u.contract == contract {
+				return ""
+			}
+		}
+	}
+	return contract
+}
+
+// whyUnproven is why nobody knows that the declared side effects are the real ones, or "".
+func (r *Runner) whyUnproven(p *plan, outcomes map[string]Outcome, key coverageKey) string {
+	if key.kind != "requirement" {
+		return ""
+	}
+	for _, e := range p.index.specs {
+		if e.Spec.Feature == key.feature && e.Spec.Requirements.Values[key.name].SideEffects == nil {
+			return ""
+		}
+	}
+	why := "no passing test of it used a contract"
+	for _, tr := range p.trials {
+		if outcomes[tr.name].Status != Passed || !contains(tr.keys, key) {
+			continue
+		}
+		shown := proof{tr.name, key.feature + ":" + key.name}
+		if r.proven[shown] {
+			return ""
+		}
+		if told := r.unproven[shown]; told != "" {
+			why = told
+		}
+	}
+	if unseen := notSeen(); unseen != "" {
+		why = unseen
+	}
+	return "its side effects are not proven: " + why
+}
+
+func (r *Runner) coverage(p *plan, outcomes map[string]Outcome) []CoverageLine {
+	uses := r.uses
+	seen := map[coverageKey]int{}
+	for u := range uses {
+		if u.outcome != "" && outcomes[u.test].Status == Passed {
+			seen[coverageKey{u.feature, "outcome", u.contract + "." + u.outcome}]++
+		}
+	}
 	var lines []CoverageLine
 	for _, key := range coverageKeys(p.index) {
 		var results []Outcome
+		for n := 0; n < seen[key]; n++ {
+			results = append(results, Outcome{Passed, ""})
+		}
 		for _, tr := range p.trials {
 			if !contains(tr.keys, key) {
 				continue
@@ -658,6 +842,12 @@ func coverage(p *plan, outcomes map[string]Outcome) []CoverageLine {
 		switch {
 		case failed > 0:
 			line.Status, line.Detail = Failed, fmt.Sprintf("%d failing test(s)", failed)
+		case passed > 0 && unusedContract(p, outcomes, uses, key) != "":
+			line.Status = Unproven
+			line.Detail = fmt.Sprintf("no passing test of it used `%s` through sdd",
+				unusedContract(p, outcomes, uses, key))
+		case passed > 0 && r.whyUnproven(p, outcomes, key) != "":
+			line.Status, line.Detail = Unproven, r.whyUnproven(p, outcomes, key)
 		case passed > 0:
 			line.Status, line.Detail = Passed, fmt.Sprintf("%d test(s)", len(results))
 		case len(results) > 0 && results[0].Status == Skipped:
@@ -781,11 +971,15 @@ func moduleRoot() string {
 	}
 }
 
-func loadIR(paths []string) (*IR, error) {
-	bin := os.Getenv("SDD_BIN")
-	if bin == "" {
-		bin = "sdd"
+func sddBin() string {
+	if bin := os.Getenv("SDD_BIN"); bin != "" {
+		return bin
 	}
+	return "sdd"
+}
+
+func loadIR(paths []string) (*IR, error) {
+	bin := sddBin()
 	cmd := exec.Command(bin, append([]string{"export"}, paths...)...)
 	cmd.Dir = moduleRoot()
 	var stderr strings.Builder
@@ -949,20 +1143,23 @@ func checkPerformance(name string, budget Budget, factory func() func(), runs in
 	return failf("`%s` over %d runs:\n  - %s", name, runs, strings.Join(problems, "\n  - "))
 }
 
-func checkAuthorization(spec *Spec, contract, role string, f func(string, *Effects) error) error {
+func checkAuthorization(spec *Spec, contract, role string, f func(string, *Context) error, ctx *Context) error {
 	allowed := contains(spec.Security.Authz.Values[role], contract)
 	denied := spec.Security.DeniedError
 	denial := "an error"
 	if denied != "" {
 		denial = fmt.Sprintf("%s (%s)", denied, spec.Errors.Values[denied].Code)
 	}
-	effects := NewEffects()
-	err := f(role, effects)
+	err := f(role, ctx)
 	if err == nil {
 		if !allowed {
 			return failf("role `%s` may not call `%s`, but the call succeeded (expected %s)", role, contract, denial)
 		}
 		return nil
+	}
+	var failure *Failure
+	if errors.As(err, &failure) {
+		return err // a guard found a problem: that is not a denial
 	}
 	code := ErrorCode(err)
 	if denied != "" && !spec.ErrorMatches(denied, code) {
@@ -972,9 +1169,19 @@ func checkAuthorization(spec *Spec, contract, role string, f func(string, *Effec
 	if allowed {
 		return failf("role `%s` may call `%s`, but was denied", role, contract)
 	}
-	if problems := Compare(&SideEffects{}, effects.Recorded()); len(problems) > 0 {
-		return failf("role `%s` was refused `%s`, but the refused call had side effects:\n  - %s",
-			role, contract, strings.Join(problems, "\n  - "))
+	ctx.talk.denied = true
+	if notSeen() == "" && !ctx.talk.contracts[spec.Feature+":"+contract] {
+		return failf("nobody saw what the refused call of `%s` did: the binding must use the contract "+
+			"through its ctx", contract)
 	}
 	return nil
+}
+
+func contains[T comparable](list []T, v T) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
 }

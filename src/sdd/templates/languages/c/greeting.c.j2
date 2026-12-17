@@ -5,14 +5,26 @@
 #include <stdio.h>
 #include <string.h>
 
-greeting_error greet(const char *name, const greeting_events *events, greeting *out) {
+/* Adds a line to greetings.log in `directory`; returns 0 if it cannot. */
+static int add_to_log(const char *directory, const char *name, int length) {
+  char path[4096];
+  int size = snprintf(path, sizeof path, "%s/greetings.log", directory);
+  if (size < 0 || (size_t)size >= sizeof path) return 0;
+  FILE *log = fopen(path, "a");
+  if (!log) return 0;
+  int written = fprintf(log, "%.*s\n", length, name);
+  return fclose(log) == 0 && written > 0;
+}
+
+greeting_error greet(const char *name, const char *directory, greeting *out) {
   const char *start = name;
   const char *end = name + strlen(name);
   while (start < end && isspace((unsigned char)*start)) start++;
   while (end > start && isspace((unsigned char)end[-1])) end--;
   if (start == end) return GREETING_EMPTY_NAME;
-  if (events && events->publish) events->publish(events->context, "Greeted");
-  snprintf(out->message, sizeof out->message, "Hello, %.*s!", (int)(end - start), start);
+  int length = (int)(end - start);
+  if (!add_to_log(directory, start, length)) return GREETING_NOT_LOGGED;
+  snprintf(out->message, sizeof out->message, "Hello, %.*s!", length, start);
   return GREETING_OK;
 }
 
@@ -22,6 +34,8 @@ const char *greeting_error_code(greeting_error error) {
       return "OK";
     case GREETING_EMPTY_NAME:
       return "EMPTY_NAME";
+    case GREETING_NOT_LOGGED:
+      return "NOT_LOGGED";
   }
   return "UNKNOWN";
 }

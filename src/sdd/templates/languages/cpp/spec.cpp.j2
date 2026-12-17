@@ -1,5 +1,8 @@
 // Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-// The test command (see README.md) runs them. Rules for writing them: `sdd guide`.
+// `./build/spec_tests` runs them: sdd sees what the code does outside the program, and compares
+// that with the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
+#include <cstdlib>
+#include <filesystem>
 #include <sdd/sdd.hpp>
 
 #include "greeting.hpp"
@@ -14,20 +17,19 @@ namespace {
 
 using namespace {{ package }};
 
-/// Test double that reports to the sdd effects recorder.
-class FakeEvents : public Events {
- public:
-  explicit FakeEvents(sdd::Effects effects) : effects_(std::move(effects)) {}
-  void publish(const std::string& name) override { effects_.event(name); }
-
- private:
-  sdd::Effects effects_;
+/// A new directory, removed at the end of the scope.
+struct TemporaryDirectory {
+  std::string path = std::filesystem::temp_directory_path() / "greeting-XXXXXX";
+  TemporaryDirectory() {
+    if (!mkdtemp(path.data())) throw std::runtime_error("cannot make a temporary directory");
+  }
+  ~TemporaryDirectory() { std::filesystem::remove_all(path); }
 };
 
 /// Calls greet, turning a GreetingError into the spec error it stands for.
-sdd::Result<Greeting> checked_greet(const GreetRequest& request, Events* events) {
+sdd::Result<Greeting> checked_greet(const GreetRequest& request, const std::string& directory) {
   try {
-    return greet(request, events);
+    return greet(request, directory);
   } catch (const GreetingError& e) {
     return sdd::error(e.code(), e.what());
   }
@@ -36,24 +38,23 @@ sdd::Result<Greeting> checked_greet(const GreetRequest& request, Events* events)
 }  // namespace
 
 SDD_TEST("FR-001", greet_a_person_by_name) {
-  FakeEvents events(ctx.effects());
-  GreetRequest request{"Ada"};
+  TemporaryDirectory directory;
+  auto greet = ctx.contract("greet").directory(directory.path);
 
-  Greeting greeting = ctx.contract("greet").call(
-      request, [&](const GreetRequest& r) { return checked_greet(r, &events); });
+  Greeting greeting = greet.call(GreetRequest{"Ada"}, [&](const GreetRequest& request) {
+    return checked_greet(request, directory.path);
+  });
 
   EXPECT_EQ(greeting.message, "Hello, Ada!");
-  ctx.effects().verify();
 }
 
 SDD_TEST("FR-002", a_blank_name_is_rejected) {
-  FakeEvents events(ctx.effects());
-  GreetRequest request{"   "};
+  TemporaryDirectory directory;
+  auto greet = ctx.contract("greet").directory(directory.path);
 
-  ctx.contract("greet").expect_error(
-      "ERR-001", request, [&](const GreetRequest& r) { return checked_greet(r, &events); });
-
-  ctx.effects().verify();
+  greet.expect_error("ERR-001", GreetRequest{"   "}, [&](const GreetRequest& request) {
+    return checked_greet(request, directory.path);
+  });
 }
 
 {% raw %}int main(int argc, char** argv) {
@@ -63,7 +64,9 @@ SDD_TEST("FR-002", a_blank_name_is_rejected) {
       // Bindings: how the tests generated from the spec call the code.
       .rule("BR-001",
             [](const sdd::Row& row) -> sdd::Result<sdd::json> {
-              auto greeting = checked_greet(GreetRequest{row.get<std::string>("name")}, nullptr);
+              TemporaryDirectory directory;
+              GreetRequest request{row.get<std::string>("name")};
+              auto greeting = checked_greet(request, directory.path);
               if (!greeting) return greeting.error();
               return sdd::json{{"message", greeting.value().message}};
             })

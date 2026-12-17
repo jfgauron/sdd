@@ -12,9 +12,15 @@ final class PHPUnitIntegrationTest extends TestCase
     /** @return array{int, string} exit code, output */
     private static function phpunit(string $mode, string ...$args): array
     {
+        return self::start('phpunit', $mode, ...$args);
+    }
+
+    /** @return array{int, string} exit code, output */
+    private static function start(string $program, string $mode, string ...$args): array
+    {
         $root = dirname(__DIR__);
         $command = array_merge(
-            [PHP_BINARY, "{$root}/vendor/bin/phpunit", '-c', "{$root}/tests/fixtures/phpunit/phpunit.xml"],
+            [PHP_BINARY, "{$root}/vendor/bin/{$program}", '-c', "{$root}/tests/fixtures/phpunit/phpunit.xml"],
             $args,
         );
         $env = getenv();
@@ -64,29 +70,38 @@ final class PHPUnitIntegrationTest extends TestCase
         self::assertNotSame(0, $code, $output);
         self::assertStringContainsString('failed   FR-001 Add numbers', $output);
         self::assertStringContainsString('Failed asserting that 3 is identical to 4.', $output);
-        self::assertStringNotContainsString('checked after the test', $output);
+        self::assertStringNotContainsString('side effects do not match', $output);
     }
 
-    public function testUnverifiedRequirementTestIsCheckedAfterwards(): void
+    public function testUndeclaredSideEffectFailsTheRun(): void
     {
-        [$code, $output] = self::phpunit('unverified');
-        self::assertSame(0, $code, $output);
-        self::assertStringContainsString('calc: 5/5 spec items covered', $output);
-
-        [$code, $output] = self::phpunit('twice');
+        [$code, $output] = self::phpunit('undeclared');
         self::assertNotSame(0, $code, $output);
-        self::assertStringContainsString(
-            "side effects do not match FR-001 (checked after the test, which did not call verify() or assertNone()):\n"
-            . '  - event `Added`: expected 1, emitted 2',
-            $output,
-        );
+        self::assertStringContainsString("side effects do not match FR-001:\n  - undeclared created file `oops`", $output);
         self::assertStringContainsString('failed   FR-001 Add numbers', $output);
     }
 
-    public function testAssertNoneReplacesTheAutomaticCheck(): void
+    public function testAProblemThatTheTestCatchesFailsTheRun(): void
     {
-        [$code, $output] = self::phpunit('assert-none');
+        [$code, $output] = self::phpunit('caught');
+        self::assertNotSame(0, $code, $output);
+        self::assertStringContainsString('failed   FR-001 Add numbers', $output);
+        self::assertStringContainsString('printer', $output);
+    }
+
+    /** ParaTest runs the tests in several processes: there is one report of them all. */
+    public function testParallelProcessesGiveOneReport(): void
+    {
+        [$code, $output] = self::start('paratest', '', '--functional', '--processes=4');
         self::assertSame(0, $code, $output);
+        self::assertSame(1, substr_count($output, 'calc: 5/5 spec items covered'), $output);
+
+        foreach ([['--processes=2'], ['--functional', '--processes=4']] as $args) {
+            [$code, $output] = self::start('paratest', 'no-test', ...$args);
+            self::assertNotSame(0, $code, $output);
+            self::assertSame(1, substr_count($output, 'calc: 4/5 spec items covered'), $output);
+            self::assertStringContainsString('strict: some spec items are not covered by a passing test', $output);
+        }
     }
 
     public function testUnknownIdFailsTheRun(): void

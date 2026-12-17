@@ -1,7 +1,11 @@
 //! End-to-end tests of the runner on tests/fixtures/calc.spec.yaml (read through
-//! `sdd export`, so the sdd CLI must be installed).
+//! `sdd export`, so the sdd CLI must be installed). Run them with `sdd test -- cargo test`.
 
-use sdd::{json, Arguments, Effects, Outcome, Report, Runner, StateMachine};
+use std::path::Path;
+
+use sdd::{
+    json, Arguments, Failure, Outcome, Report, Runner, StateMachine, TestContext, TestResult,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -10,17 +14,22 @@ struct AddInput {
     b: i64,
 }
 
-fn add(a: i64, b: i64, events: Option<&Effects>, role: &str) -> Result<i64, &'static str> {
+/// Writes added.log in `directory`, if there is one.
+fn add(a: i64, b: i64, directory: Option<&Path>, role: &str) -> Result<i64, &'static str> {
     if role != "user" {
         return Err("FORBIDDEN");
     }
     if a >= 1000 || b >= 1000 {
         return Err("TOO_BIG");
     }
-    if let Some(events) = events {
-        events.event("Added");
+    if let Some(directory) = directory {
+        write(directory, "added.log");
     }
     Ok(a + b)
+}
+
+fn write(directory: &Path, name: &str) {
+    std::fs::write(directory.join(name), "x").unwrap();
 }
 
 fn sign(n: i64) -> Result<&'static str, &'static str> {
@@ -59,7 +68,7 @@ impl StateMachine for Door {
 
 fn base() -> Runner {
     Runner::new()
-        .specs(&["tests/fixtures"])
+        .specs(&["tests/fixtures/calc.spec.yaml"])
         .strict(true)
         .perf_runs(5)
 }
@@ -82,22 +91,36 @@ fn with_perf(r: Runner) -> Runner {
     })
 }
 
+/// Calls add through its contract, in a new directory.
+fn add_as(
+    ctx: &TestContext,
+    f: impl Fn(&Path) -> Result<i64, &'static str>,
+) -> Result<i64, Failure> {
+    let directory = tempfile::tempdir().unwrap();
+    ctx.contract("add")
+        .directory(&directory)
+        .call(&AddInput { a: 1, b: 2 }, |_| f(directory.path()))
+}
+
 fn with_authz(r: Runner) -> Runner {
-    r.authorization("add", |role, effects| {
-        add(1, 2, Some(effects), role).map(|_| ())
+    r.authorization("add", |role, ctx| {
+        add_as(ctx, |directory| add(1, 2, Some(directory), role)).map(drop)
     })
 }
 
+fn adds(ctx: &TestContext) -> TestResult {
+    let sum = add_as(ctx, |directory| add(1, 2, Some(directory), "user"))?;
+    assert_eq!(sum, 3);
+    Ok(())
+}
+
 fn with_test(r: Runner) -> Runner {
-    r.test("FR-001", "add_numbers", |ctx| {
-        let events = ctx.effects();
-        let sum = ctx.contract("add").call(&AddInput { a: 1, b: 2 }, |i| {
-            add(i.a, i.b, Some(&events), "user")
-        })?;
-        assert_eq!(sum, 3);
-        ctx.effects().verify()?;
-        Ok(())
-    })
+    r.test("FR-001", "add_numbers", adds)
+}
+
+/// All bindings, and `test` for FR-001.
+fn testing(test: impl Fn(&TestContext) -> TestResult + Send + Sync + 'static) -> Runner {
+    with_authz(with_perf(with_door(with_rule(base())))).test("FR-001", "add", test)
 }
 
 fn complete() -> Runner {
@@ -107,7 +130,6 @@ fn complete() -> Runner {
 fn quiet() -> Arguments {
     Arguments {
         quiet: true,
-        test_threads: Some(1),
         ..Arguments::default()
     }
 }
@@ -180,19 +202,99 @@ fn forbidden_transition_accepted_fails() {
 
 #[test]
 fn undeclared_side_effect_fails() {
-    let runner = with_authz(with_perf(with_door(with_rule(base())))).test("FR-001", "add", |ctx| {
-        ctx.effects().event("Added");
-        ctx.effects().event("Oops");
-        ctx.effects().verify()?;
+    let report = run(testing(|ctx| {
+        add_as(ctx, |directory| {
+            write(directory, "oops");
+            add(1, 2, Some(directory), "user")
+        })?;
         Ok(())
+    }));
+    assert_eq!(
+        failure(&report, "add"),
+        "side effects do not match FR-001:\n  - undeclared created file `oops`"
+    );
+}
+
+#[test]
+fn side_effect_that_does_not_happen_fails() {
+    let report = run(testing(|ctx| {
+        add_as(ctx, |_| Ok(3))?;
+        Ok(())
+    }));
+    let message = failure(&report, "add");
+    assert!(
+        message.contains("expected created file `added.log`, none"),
+        "{message}"
+    );
+}
+
+#[test]
+fn parallel_tests_are_seen_apart() {
+    let mut runner = with_authz(with_perf(with_door(base()))).rule("BR-001", |row| {
+        // It runs in the same process while others call functions, and leaves files meanwhile.
+        let directory = tempfile::tempdir().unwrap();
+        write(directory.path(), "noise");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        sign(row.get("n")).map(|s| json!({ "sign": s }))
     });
-    let message = failure(&run(runner), "add");
-    assert!(message.contains("undeclared event `Oops`"), "{message}");
+    for n in 0..12 {
+        runner = runner.test("FR-001", &format!("good_{n}"), adds);
+        runner = runner.test("FR-001", &format!("bad_{n}"), move |ctx| {
+            add_as(ctx, |directory| {
+                write(directory, &format!("oops_{n}"));
+                add(1, 2, Some(directory), "user")
+            })?;
+            Ok(())
+        });
+    }
+    let args = Arguments {
+        test_threads: Some(16),
+        ..quiet()
+    };
+    let report = runner.execute(args).unwrap();
+    assert_eq!(report.outcomes.len(), 33);
+    for (name, outcome) in &report.outcomes {
+        let expected = match name.strip_prefix("bad_") {
+            Some(n) => Outcome::Failed(format!(
+                "side effects do not match FR-001:\n  - undeclared created file `oops_{n}`"
+            )),
+            None => Outcome::Passed,
+        };
+        assert_eq!(outcome, &expected, "{name}");
+    }
+}
+
+#[test]
+fn performance_runs_alone_after_the_others() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RUNNING: AtomicUsize = AtomicUsize::new(0);
+    static ENDED: AtomicUsize = AtomicUsize::new(0);
+    let mut runner = with_rule(base()).performance("add", || {
+        || {
+            assert_eq!(RUNNING.load(Ordering::SeqCst), 0);
+            assert_eq!(ENDED.load(Ordering::SeqCst), 8);
+        }
+    });
+    for n in 0..8 {
+        runner = runner.test("BR-001", &format!("slow_{n}"), |_| {
+            RUNNING.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            RUNNING.fetch_sub(1, Ordering::SeqCst);
+            ENDED.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    let args = Arguments {
+        test_threads: Some(16),
+        ..quiet()
+    };
+    let report = runner.execute(args).unwrap();
+    assert!(!report.tests_failed, "{:#?}", report.outcomes);
 }
 
 #[test]
 fn contract_input_is_validated() {
-    let runner = with_authz(with_perf(with_door(with_rule(base())))).test("FR-001", "add", |ctx| {
+    let runner = testing(|ctx| {
         ctx.contract("add")
             .call(&json!({ "a": 1, "b": "2" }), |_| Ok::<_, &str>(3))?;
         Ok(())
@@ -206,8 +308,32 @@ fn contract_input_is_validated() {
 }
 
 #[test]
+fn contract_output_is_validated() {
+    let report = run(testing(|ctx| {
+        let input = AddInput { a: 1, b: 2 };
+        // A problem that the test does not look at fails it too.
+        let _ = ctx.contract("add").call(&input, |_| Ok::<_, &str>("3"));
+        Ok(())
+    }));
+    let message = failure(&report, "add");
+    assert!(
+        message.contains("add output violates its schema"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_panic_in_the_function_fails_the_test() {
+    let report = run(testing(|ctx| {
+        add_as(ctx, |_| panic!("boom"))?;
+        Ok(())
+    }));
+    assert_eq!(failure(&report, "add"), "panicked: boom");
+}
+
+#[test]
 fn undeclared_error_fails() {
-    let runner = with_authz(with_perf(with_door(with_rule(base())))).test("FR-001", "add", |ctx| {
+    let runner = testing(|ctx| {
         ctx.contract("add")
             .call(&AddInput { a: 1, b: 2 }, |_| Err::<i64, _>("UNUSED"))?;
         Ok(())
@@ -221,7 +347,7 @@ fn undeclared_error_fails() {
 
 #[test]
 fn expected_error_helper() {
-    let runner = with_authz(with_perf(with_door(with_rule(base())))).test("FR-001", "add", |ctx| {
+    let runner = testing(|ctx| {
         let guard = ctx.contract("add");
         guard.expect_error("ERR-001", &AddInput { a: 1000, b: 1 }, |i| {
             add(i.a, i.b, None, "user")
@@ -241,8 +367,8 @@ fn expected_error_helper() {
 #[test]
 fn forbidden_role_that_gets_through_fails() {
     let runner = with_test(with_perf(with_door(with_rule(base()))))
-        .authorization("add", |_role, effects| {
-            add(1, 2, Some(effects), "user").map(|_| ())
+        .authorization("add", |_role, ctx| {
+            add_as(ctx, |directory| add(1, 2, Some(directory), "user")).map(drop)
         });
     let message = failure(&run(runner), "calc::add[as-guest]");
     assert!(
@@ -254,16 +380,33 @@ fn forbidden_role_that_gets_through_fails() {
 #[test]
 fn refused_call_with_side_effects_fails() {
     let runner =
-        with_test(with_perf(with_door(with_rule(base())))).authorization("add", |role, effects| {
-            effects.event("Audit");
-            add(1, 2, None, role).map(|_| ())
+        with_test(with_perf(with_door(with_rule(base())))).authorization("add", |role, ctx| {
+            add_as(ctx, |directory| {
+                write(directory, "audit");
+                add(1, 2, Some(directory), role)
+            })
+            .map(drop)
         });
     let message = failure(&run(runner), "calc::add[as-guest]");
     assert!(
         message.contains("refused call had side effects"),
         "{message}"
     );
-    assert!(message.contains("undeclared event `Audit`"), "{message}");
+    assert!(
+        message.contains("undeclared created file `audit`"),
+        "{message}"
+    );
+}
+
+#[test]
+fn refused_call_that_nobody_saw_fails() {
+    let runner = with_test(with_perf(with_door(with_rule(base()))))
+        .authorization("add", |role, _ctx| add(1, 2, None, role).map(drop));
+    let message = failure(&run(runner), "calc::add[as-guest]");
+    assert!(
+        message.contains("nobody saw what the refused call of `add` did"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -329,135 +472,13 @@ fn missing_binding_is_skipped_and_reported() {
     assert!(report.strict_failed);
 }
 
-// --- side-effect counts and the automatic check (tests/fixtures-effects) ---------
-
-fn notify() -> Runner {
-    Runner::new().specs(&["tests/fixtures-effects"])
-}
-
-fn send(effects: &Effects, times: usize) {
-    for _ in 0..times {
-        effects.event("Sent");
-        effects.call("mailer", "send");
-    }
-}
-
-fn passed(report: &Report, test: &str) {
-    assert_eq!(
-        report.outcome(test),
-        Some(&Outcome::Passed),
-        "{:#?}",
-        report.outcomes
-    );
-}
-
-#[test]
-fn event_and_call_counts_are_checked() {
-    let report = run(notify()
-        .test("FR-002", "three", |ctx| {
-            send(&ctx.effects(), 3);
-            ctx.effects().verify()?;
-            Ok(())
-        })
-        .test("FR-002", "two", |ctx| {
-            send(&ctx.effects(), 2);
-            ctx.effects().verify()?;
-            Ok(())
-        })
-        .test("FR-002", "none", |ctx| {
-            ctx.effects().verify()?;
-            Ok(())
-        })
-        .test("FR-001", "default_count_is_one", |ctx| {
-            ctx.effects().event("Sent");
-            ctx.effects().event("Sent");
-            ctx.effects().verify()?;
-            Ok(())
-        }));
-    assert_eq!(
-        failure(&report, "three"),
-        "side effects do not match FR-002:\n  - event `Sent`: expected 2, emitted 3"
-    );
-    // `count: any` accepts any number of calls but at least one.
-    passed(&report, "two");
-    assert_eq!(
-        failure(&report, "none"),
-        "side effects do not match FR-002:\n  - expected event `Sent`, not emitted\n  \
-         - expected external call `mailer.send`, not made"
-    );
-    assert_eq!(
-        failure(&report, "default_count_is_one"),
-        "side effects do not match FR-001:\n  - event `Sent`: expected 1, emitted 2"
-    );
-}
-
-#[test]
-fn requirement_test_without_verify_passes_when_effects_match() {
-    let report = run(notify().test("FR-001", "send", |ctx| {
-        ctx.effects().event("Sent");
-        Ok(())
-    }));
-    passed(&report, "send");
-}
-
-#[test]
-fn requirement_test_without_verify_fails_when_effects_differ() {
-    let report = run(
-        notify().test_for(&["FR-003", "FR-001", "FR-002"], "send", |ctx| {
-            ctx.effects().event("Sent");
-            ctx.effects().event("Oops");
-            Ok(())
-        }),
-    );
-    assert_eq!(
-        failure(&report, "send"),
-        "side effects do not match FR-001 (checked after the test, which did not call \
-         verify() or assert_none()):\n  - undeclared event `Oops`"
-    );
-}
-
-#[test]
-fn assert_none_replaces_the_automatic_check() {
-    let report = run(notify()
-        .test("FR-001", "failure_path", |ctx| {
-            ctx.effects().assert_none()?;
-            Ok(())
-        })
-        .test("FR-001", "effects_after_assert_none", |ctx| {
-            ctx.effects().assert_none()?;
-            ctx.effects().event("Oops");
-            Ok(())
-        })
-        .test("FR-001", "not_none", |ctx| {
-            ctx.effects().event("Sent");
-            ctx.effects().assert_none()?;
-            Ok(())
-        }));
-    passed(&report, "failure_path");
-    // The flag is set: nothing is checked after the test.
-    passed(&report, "effects_after_assert_none");
-    assert_eq!(
-        failure(&report, "not_none"),
-        "expected no side effects:\n  - undeclared event `Sent`"
-    );
-}
-
 #[test]
 fn failing_test_keeps_its_own_failure() {
-    let report = run(notify().test("FR-001", "fails", |ctx| {
-        ctx.effects().event("Oops");
+    let report = run(testing(|ctx| {
+        add_as(ctx, |_| Ok(3))?;
         Err("its own failure".into())
     }));
-    assert_eq!(failure(&report, "fails"), "its own failure");
-}
-
-#[test]
-fn requirement_without_side_effects_is_not_checked() {
-    let report = run(notify().test("FR-003", "anything", |ctx| {
-        ctx.effects().event("Whatever");
-        Ok(())
-    }));
-    passed(&report, "anything");
+    assert_eq!(failure(&report, "add"), "its own failure");
 }
 
 #[test]
@@ -468,7 +489,7 @@ fn ir_version_1_is_rejected() {
         .execute(quiet())
         .unwrap_err();
     assert!(
-        error.contains("spec document version 1 is not supported (expected 2)"),
+        error.contains("spec document version 1 is not supported (expected 4)"),
         "{error}"
     );
 }

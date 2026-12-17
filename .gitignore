@@ -10,7 +10,7 @@ build/
 src/sdd/runtimes/rust/target/
 src/sdd/runtimes/rust/Cargo.lock
 src/sdd/runtimes/go/go.sum
-src/sdd/runtimes/*/bin/
+src/sdd/runtimes/dotnet/bin/
 src/sdd/runtimes/*/obj/
 src/sdd/runtimes/*/tests/bin/
 src/sdd/runtimes/*/tests/obj/

@@ -1,11 +1,13 @@
 // End-to-end tests of the runner on test/calc.spec.yaml (read through `sdd export`, so
-// the sdd CLI must be installed). Same scenarios as the Rust runtime's tests.
+// the sdd CLI must be installed). Run them with `sdd test -- npm test`.
 import assert from "node:assert/strict";
-import { dirname } from "node:path";
-import { test } from "node:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { Effects, Runner, compare } from "../index.js";
+import { Runner } from "../index.js";
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -16,11 +18,23 @@ class CodedError extends Error {
   }
 }
 
-function add(a, b, events, role) {
+const base = mkdtempSync(join(tmpdir(), "sdd-"));
+after(() => rmSync(base, { recursive: true }));
+const tempDir = () => mkdtempSync(join(base, "t-"));
+const write = (directory, name) => writeFileSync(join(directory, name), "x");
+
+/** Writes added.log in `directory`, if there is one. */
+function add(a, b, directory, role = "user") {
   if (role !== "user") throw new CodedError("FORBIDDEN");
   if (a >= 1000 || b >= 1000) throw new CodedError("TOO_BIG");
-  events?.event("Added");
+  if (directory) write(directory, "added.log");
   return a + b;
+}
+
+/** Call `fn(directory)` through the contract of `add`, in a new directory. */
+function addAs(ctx, fn, input = { a: 1, b: 2 }) {
+  const directory = tempDir();
+  return ctx.contract("add", { directory }).call(input, () => fn(directory));
 }
 
 function sign(n) {
@@ -40,26 +54,16 @@ const door = (allowSame = false) => ({
 const parts = {
   rule: (r) => r.rule("BR-001", ({ n }) => ({ sign: sign(n) })),
   door: (r) => r.stateMachine("door", door()),
-  perf: (r) => r.performance("add", () => () => add(1, 2, null, "user")),
-  authz: (r) => r.authorization("add", (role, effects) => add(1, 2, effects, role)),
+  perf: (r) => r.performance("add", () => () => add(1, 2)),
+  authz: (r) => r.authorization("add", (role, ctx) => addAs(ctx, (directory) => add(1, 2, directory, role))),
   test: (r) =>
     r.test("FR-001", "add_numbers", (ctx) => {
-      const sum = ctx.contract("add").call({ a: 1, b: 2 }, (i) => add(i.a, i.b, ctx.effects, "user"));
-      assert.equal(sum, 3);
-      ctx.effects.verify();
+      assert.equal(addAs(ctx, (directory) => add(1, 2, directory)), 3);
     }),
-  audit: (r) =>
-    r.test("FR-002", "add_and_audit", (ctx) => {
-      add(1, 2, ctx.effects, "user");
-      add(3, 4, ctx.effects, "user");
-      ctx.effects.call("audit", "log");
-      ctx.effects.verify();
-    }),
-  quiet: (r) => r.test("FR-003", "add_quietly", () => assert.equal(add(1, 2, null, "user"), 3)),
 };
 
 function runner(...without) {
-  let r = new Runner({ specs: ["test"], strict: true, perfRuns: 5, root });
+  let r = new Runner({ specs: ["test/calc.spec.yaml"], strict: true, perfRuns: 5, root });
   for (const [name, add] of Object.entries(parts)) if (!without.includes(name)) r = add(r);
   return r;
 }
@@ -74,10 +78,10 @@ test("everything passes and is covered", async () => {
   const report = await runner().execute();
   assert.equal(report.testsFailed, false, JSON.stringify(report.outcomes, null, 2));
   assert.equal(report.strictFailed, false);
-  assert.equal(report.coverage.length, 7);
+  assert.equal(report.coverage.length, 5);
   assert.ok(report.coverage.every((l) => l.status === "passed"), JSON.stringify(report.coverage));
-  // 3 tests + 4 rows + 2 states + 1 performance + 2 authorization cells
-  assert.equal(Object.keys(report.outcomes).length, 12);
+  // 1 test + 4 rows + 2 states + 1 performance + 2 authorization cells
+  assert.equal(Object.keys(report.outcomes).length, 10);
 });
 
 test("wrong rule output is reported", async () => {
@@ -99,11 +103,83 @@ test("forbidden transition accepted fails", async () => {
 
 test("undeclared side effect fails", async () => {
   const r = runner("test").test("FR-001", "add", (ctx) => {
-    ctx.effects.event("Added");
-    ctx.effects.event("Oops");
-    ctx.effects.verify();
+    addAs(ctx, (directory) => {
+      write(directory, "oops");
+      return add(1, 2, directory);
+    });
   });
-  assert.match(failure(await r.execute(), "add"), /undeclared event `Oops`/);
+  assert.equal(
+    failure(await r.execute(), "add"),
+    "side effects do not match FR-001:\n  - undeclared created file `oops`",
+  );
+});
+
+test("a side effect that does not happen fails", async () => {
+  const r = runner("test").test("FR-001", "add", (ctx) => addAs(ctx, () => 3));
+  assert.match(failure(await r.execute(), "add"), /expected created file `added\.log`, none/);
+});
+
+test("the side effects of an async function are seen until it ends", async () => {
+  const r = runner("test").test("FR-001", "add", async (ctx) => {
+    await addAs(ctx, async (directory) => {
+      await new Promise((done) => setTimeout(done, 50));
+      write(directory, "oops");
+      return add(1, 2, directory);
+    });
+  });
+  assert.match(failure(await r.execute(), "add"), /undeclared created file `oops`/);
+});
+
+test("a call that the test does not wait for fails, and the next tests run", async () => {
+  let finish;
+  const r = runner("test")
+    .test("FR-001", "add", (ctx) => {
+      addAs(ctx, async (directory) => {
+        await new Promise((done) => (finish = done));
+        return add(1, 2, directory);
+      });
+    })
+    .test("FR-001", "next", (ctx) => {
+      finish();
+      addAs(ctx, (directory) => add(1, 2, directory));
+    });
+  const report = await r.execute();
+  assert.equal(failure(report, "add"), "`add` was used, but the test ended before it did: add `await`");
+  assert.equal(report.outcomes.next.status, "passed", JSON.stringify(report.outcomes.next));
+});
+
+test("without a session, side effects are unproven", async () => {
+  const session = process.env.SDD_SESSION;
+  delete process.env.SDD_SESSION;
+  let report;
+  try {
+    report = await runner().execute();
+  } finally {
+    if (session !== undefined) process.env.SDD_SESSION = session;
+  }
+  assert.equal(report.testsFailed, false, JSON.stringify(report.outcomes));
+  assert.equal(report.strictFailed, true);
+  assert.equal(report.coverage[0].status, "unproven");
+  assert.match(report.coverage[0].detail, /`sdd test`/);
+});
+
+test("runs at the same time are seen apart", async () => {
+  const reports = await Promise.all(Array.from({ length: 4 }, () => runner().execute()));
+  for (const report of reports) assert.equal(report.strictFailed || report.testsFailed, false, JSON.stringify(report));
+});
+
+// Strict mode fails this file if something is not covered.
+describe("a concurrent suite", { concurrency: true }, async () => {
+  const r = runner();
+  for (let n = 0; n < 8; n++) {
+    r.test("FR-001", `parallel_${n}`, async (ctx) => {
+      await addAs(ctx, async (directory) => {
+        await new Promise((done) => setTimeout(done, 5));
+        return add(1, 2, directory);
+      });
+    });
+  }
+  await r.run();
 });
 
 test("contract input is validated", async () => {
@@ -134,14 +210,14 @@ test("undeclared error fails", async () => {
 test("expected error helper", async () => {
   const r = runner("test").test("FR-001", "add", (ctx) => {
     const guard = ctx.contract("add");
-    guard.expectError("ERR-001", { a: 1000, b: 1 }, (i) => add(i.a, i.b, null, "user"));
-    guard.expectError("ERR-001", { a: 1, b: 1 }, (i) => add(i.a, i.b, null, "user"));
+    guard.expectError("ERR-001", { a: 1000, b: 1 }, (i) => add(i.a, i.b));
+    guard.expectError("ERR-001", { a: 1, b: 1 }, (i) => add(i.a, i.b));
   });
   assert.match(failure(await r.execute(), "add"), /expected ERR-001 \(TOO_BIG\), but `add` succeeded/);
 });
 
 test("forbidden role that gets through fails", async () => {
-  const r = runner("authz").authorization("add", (_role, effects) => add(1, 2, effects, "user"));
+  const r = runner("authz").authorization("add", (_role, ctx) => addAs(ctx, (directory) => add(1, 2, directory)));
   assert.match(
     failure(await r.execute(), "calc::add[as-guest]"),
     /role `guest` may not call `add`, but the call succeeded \(expected ERR-003 \(FORBIDDEN\)\)/,
@@ -149,13 +225,20 @@ test("forbidden role that gets through fails", async () => {
 });
 
 test("refused call with side effects fails", async () => {
-  const r = runner("authz").authorization("add", (role, effects) => {
-    effects.event("Audit");
-    return add(1, 2, null, role);
-  });
+  const r = runner("authz").authorization("add", (role, ctx) =>
+    addAs(ctx, (directory) => {
+      write(directory, "audit");
+      return add(1, 2, directory, role);
+    }),
+  );
   const message = failure(await r.execute(), "calc::add[as-guest]");
   assert.match(message, /refused call had side effects/);
-  assert.match(message, /undeclared event `Audit`/);
+  assert.match(message, /undeclared created file `audit`/);
+});
+
+test("refused call that nobody saw fails", async () => {
+  const r = runner("authz").authorization("add", (role) => add(1, 2, null, role));
+  assert.match(failure(await r.execute(), "calc::add[as-guest]"), /nobody saw what the refused call of `add` did/);
 });
 
 test("unknown test id is a configuration error", async () => {
@@ -188,174 +271,16 @@ test("missing binding is skipped and reported", async () => {
   assert.equal(report.strictFailed, true);
 });
 
-test("effects compare messages", () => {
-  const effects = new Effects();
-  effects.db("orders", 2);
-  effects.db("audit", 1);
-  effects.call("mailer", "send");
-  effects.cacheInvalidated("cart:1");
-  effects.cacheInvalidated("session:1");
-  const problems = compare(
-    {
-      db: { orders: 1, carts: "emptied" },
-      events: [{ name: "OrderPlaced", count: 1 }],
-      external_calls: [{ service: "inventory", operation: "reserve", count: 1 }],
-      cache_invalidated: ["cart:{customer_id}"],
-    },
-    effects.recorded(),
-  );
-  for (const wanted of [
-    "`orders`: expected +1 rows, recorded +2",
-    "expected a change to `carts` (emptied), none recorded",
-    "undeclared change to `audit`: 1",
-    "expected event `OrderPlaced`, not emitted",
-    "expected external call `inventory.reserve`, not made",
-    "undeclared external call `mailer.send`",
-    "undeclared cache invalidation `session:1`",
-  ]) {
-    assert.ok(problems.includes(wanted), `missing ${wanted} in ${JSON.stringify(problems)}`);
-  }
-});
-
-test("effects compare counts", () => {
-  const effects = new Effects();
-  for (const name of ["Placed", "Placed", "Placed", "Shipped", "Logged", "Logged", "Extra", "Extra"]) {
-    effects.event(name);
-  }
-  for (const [service, operation] of [
-    ["mailer", "send"],
-    ["mailer", "send"],
-    ["bank", "charge"],
-    ["zeta", "ping"],
-    ["alpha", "ping"],
-    ["alpha", "ping"],
-  ]) {
-    effects.call(service, operation);
-  }
-  const problems = compare(
-    {
-      events: [
-        { name: "Shipped", count: 2 },
-        { name: "Placed", count: 2 },
-        { name: "Logged", count: null },
-        { name: "Missing", count: null },
-      ],
-      external_calls: [
-        { service: "mailer", operation: "send", count: 1 },
-        { service: "bank", operation: "charge", count: null },
-        { service: "bank", operation: "refund", count: 1 },
-      ],
-    },
-    effects.recorded(),
-  );
-  assert.deepEqual(problems, [
-    "event `Shipped`: expected 2, emitted 1",
-    "event `Placed`: expected 2, emitted 3",
-    "expected event `Missing`, not emitted",
-    "undeclared event `Extra`",
-    "expected external call `bank.refund`, not made",
-    "external call `mailer.send`: expected 1, made 2",
-    "undeclared external call `alpha.ping`",
-    "undeclared external call `zeta.ping`",
-  ]);
-});
-
-test("an event declared by name is expected exactly once", async () => {
-  const r = runner("test").test("FR-001", "add", (ctx) => {
-    add(1, 2, ctx.effects, "user");
-    add(1, 2, ctx.effects, "user");
-    ctx.effects.verify();
-  });
-  assert.equal(
-    failure(await r.execute(), "add"),
-    "side effects do not match FR-001:\n  - event `Added`: expected 1, emitted 2",
-  );
-});
-
-test("count any accepts several, a call count is exact", async () => {
-  const r = runner("audit").test("FR-002", "audit", (ctx) => {
-    add(1, 2, ctx.effects, "user");
-    add(1, 2, ctx.effects, "user");
-    add(1, 2, ctx.effects, "user");
-    ctx.effects.call("audit", "log");
-    ctx.effects.call("audit", "log");
-    ctx.effects.verify();
-  });
-  assert.equal(
-    failure(await r.execute(), "audit"),
-    "side effects do not match FR-002:\n  - external call `audit.log`: expected 1, made 2",
-  );
-});
-
-test("a requirement test that does not verify passes when its effects match", async () => {
-  const r = runner("test").test("FR-001", "add", (ctx) => {
-    assert.equal(add(1, 2, ctx.effects, "user"), 3);
-  });
-  const report = await r.execute();
-  assert.equal(report.outcomes.add.status, "passed", JSON.stringify(report.outcomes.add));
-});
-
-test("a requirement test that does not verify fails when its effects do not match", async () => {
-  const r = runner("test").test("FR-001", "add", (ctx) => {
-    ctx.effects.event("Oops");
-  });
-  assert.equal(
-    failure(await r.execute(), "add"),
-    "side effects do not match FR-001 (checked after the test, which did not call verify() or assertNone()):\n" +
-      "  - expected event `Added`, not emitted\n" +
-      "  - undeclared event `Oops`",
-  );
-});
-
-test("the automatic check follows registration order and skips requirements without side effects", async () => {
-  const r = runner("test").test(["FR-003", "FR-002", "FR-001"], "add", (ctx) => {
-    add(1, 2, ctx.effects, "user");
-  });
-  assert.equal(
-    failure(await r.execute(), "add"),
-    "side effects do not match FR-002 (checked after the test, which did not call verify() or assertNone()):\n" +
-      "  - expected external call `audit.log`, not made",
-  );
-});
-
-test("assertNone replaces the automatic check", async () => {
-  const r = runner("test").test("FR-001", "refused", (ctx) => {
-    ctx.contract("add").expectError("ERR-001", { a: 1000, b: 1 }, (i) => add(i.a, i.b, ctx.effects, "user"));
-    ctx.effects.assertNone();
-    ctx.effects.clear();
-  });
-  const report = await r.execute();
-  assert.equal(report.outcomes.refused.status, "passed", JSON.stringify(report.outcomes.refused));
-});
-
-test("assertNone fails when something was recorded", async () => {
-  const r = runner("test").test("FR-001", "add", (ctx) => {
-    add(1, 2, ctx.effects, "user");
-    ctx.effects.assertNone();
-  });
-  assert.equal(failure(await r.execute(), "add"), "expected no side effects:\n  - undeclared event `Added`");
-});
-
 test("a failing test keeps its own failure", async () => {
   const r = runner("test").test("FR-001", "add", (ctx) => {
-    ctx.effects.event("Oops");
-    assert.equal(add(1, 2, ctx.effects, "user"), 4);
+    assert.equal(addAs(ctx, () => 3), 4);
   });
   const message = failure(await r.execute(), "add");
   assert.match(message, /Expected values to be strictly equal/);
-  assert.doesNotMatch(message, /checked after the test/);
-});
-
-test("a requirement without side effects gets no automatic check", async () => {
-  const r = runner("quiet").test("FR-003", "quiet", (ctx) => {
-    add(1, 2, ctx.effects, "user");
-    ctx.effects.call("anything", "goes");
-  });
-  const report = await r.execute();
-  assert.equal(report.outcomes.quiet.status, "passed", JSON.stringify(report.outcomes.quiet));
+  assert.doesNotMatch(message, /side effects/);
 });
 
 test("spec document version 1 is rejected", async () => {
   const r = new Runner({ ir: { sdd_ir: 1, specs: [] } });
-  await assert.rejects(r.execute(), /spec document version 1 is not supported \(expected 2\)/);
+  await assert.rejects(r.execute(), /spec document version 1 is not supported \(expected 4\)/);
 });

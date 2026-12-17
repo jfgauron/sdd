@@ -1,7 +1,7 @@
 {
   "name": "sdd",
-  "version": "0.1.0",
-  "description": "JavaScript/TypeScript runtime for sdd specs: generated tests, effects recorder, contract guard, coverage (node:test).",
+  "version": "0.2.0",
+  "description": "JavaScript/TypeScript runtime for sdd specs: generated tests, side effects, contract guard, coverage (node:test).",
   "license": "MIT-0",
   "private": true,
   "type": "module",

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -22,79 +23,120 @@ type Contract struct {
 	name     string
 	contract *ContractSpec
 	spec     *Spec
+	used     func(outcome string)
+	talk     *talk
+	at       string
 }
 
-func newContract(spec *Spec, name string) (*Contract, error) {
+func newContract(spec *Spec, name string, used func(outcome string), talk *talk) (*Contract, error) {
 	c, ok := spec.Contracts.Get(name)
 	if !ok {
 		return nil, failf("unknown contract `%s` in %s", name, spec.Feature)
 	}
-	return &Contract{name: name, contract: c, spec: spec}, nil
+	if c.Mode != "call" {
+		return nil, failf("contract `%s` is a %s interface, not a function: use Interface(%q, sdd.At{...})",
+			name, c.Kind, name)
+	}
+	return &Contract{name: name, contract: c, spec: spec, used: used, talk: talk}, nil
 }
 
 // Name is the contract's name.
 func (c *Contract) Name() string { return c.name }
 
+// In sets the directory that the code works in: its files are compared with the spec by
+// their names there. The default is a new directory of sdd.
+func (c *Contract) In(directory string) *Contract {
+	copied := *c
+	copied.at = directory
+	return &copied
+}
+
+// run calls f while sdd looks at what leaves the process.
+func run[I, O any](c *Contract, input I, f func(I) (O, error)) (value O, err error, problem error) {
+	if problem = validateRaw(c.contract.Input, input, c.name+" input"); problem != nil {
+		return
+	}
+	c.used("")
+	asked := func() map[string]any {
+		found := map[string]any{"contract": c.spec.Feature + ":" + c.name, "options": map[string]any{}}
+		if c.at != "" {
+			directory, _ := filepath.Abs(c.at)
+			found["options"] = map[string]any{"directory": directory}
+		}
+		return found
+	}
+	if _, problem = c.talk.ask("begin", asked()); problem != nil {
+		return
+	}
+	failed := true
+	defer func() { // also after a panic
+		end := asked()
+		end["failed"] = failed
+		if _, wrong := c.talk.ask("end", end); wrong != nil && problem == nil {
+			problem = wrong
+		}
+	}()
+	value, err = f(input)
+	failed = err != nil
+	return
+}
+
 // Call validates input, calls f(input) and validates its output. An error result fails
 // the test (use ExpectError when an error is expected).
 func Call[I, O any](c *Contract, input I, f func(I) (O, error)) (O, error) {
 	var zero O
-	if err := c.CheckInput(input); err != nil {
-		return zero, err
+	value, err, problem := run(c, input, f)
+	if problem != nil {
+		return zero, c.talk.keep(problem)
 	}
-	value, err := f(input)
 	if err != nil {
 		id, problem := c.declared(err)
 		if problem != nil {
-			return zero, problem
+			return zero, c.talk.keep(problem)
 		}
-		return zero, failf("`%s` failed with %s (%s): %v", c.name, id, ErrorCode(err), err)
+		return zero, &declaredError{fmt.Sprintf("`%s` failed with %s (%s): %v", c.name, id, ErrorCode(err), err), err}
 	}
-	if err := c.CheckOutput(value); err != nil {
-		return zero, err
+	if err := validateRaw(c.contract.Output, value, c.name+" output"); err != nil {
+		return zero, c.talk.keep(err)
 	}
 	return value, nil
 }
+
+// declaredError is an error of the catalog: an authorization binding can return it.
+type declaredError struct {
+	message string
+	err     error
+}
+
+func (e *declaredError) Error() string { return e.message }
+func (e *declaredError) Code() string  { return ErrorCode(e.err) }
+func (e *declaredError) Unwrap() error { return e.err }
 
 // ExpectError validates input, calls f(input) and requires it to fail with errorID.
 func ExpectError[I, O any](c *Contract, errorID string, input I, f func(I) (O, error)) error {
 	expected, ok := c.spec.Errors.Get(errorID)
 	if !ok {
-		return failf("unknown error %s", errorID)
+		return c.talk.keep(failf("unknown error %s", errorID))
 	}
-	if err := c.CheckInput(input); err != nil {
-		return err
+	_, err, problem := run(c, input, f)
+	if problem != nil {
+		return c.talk.keep(problem)
 	}
-	_, err := f(input)
 	if err == nil {
-		return failf("expected %s (%s), but `%s` succeeded", errorID, expected.Code, c.name)
+		return c.talk.keep(failf("expected %s (%s), but `%s` succeeded", errorID, expected.Code, c.name))
 	}
 	id, problem := c.declared(err)
 	if problem != nil {
-		return problem
+		return c.talk.keep(problem)
 	}
 	if id != errorID {
-		return failf("expected %s (%s), got %s (%s): %v", errorID, expected.Code, id, ErrorCode(err), err)
+		return c.talk.keep(failf("expected %s (%s), got %s (%s): %v", errorID, expected.Code, id, ErrorCode(err), err))
 	}
 	return nil
 }
 
-// CheckInput validates a value against the contract's input schema.
-func (c *Contract) CheckInput(input any) error {
-	return validateRaw(c.contract.Input, input, c.name+" input")
-}
-
-// CheckOutput validates a value against the contract's output schema (if it has one).
-func (c *Contract) CheckOutput(output any) error {
-	return validateRaw(c.contract.Output, output, c.name+" output")
-}
-
-// CheckError returns the catalog ID of err, or a failure if the error is not in the
-// catalog or not declared in the contract's raises.
-func (c *Contract) CheckError(err error) (string, error) {
-	return c.declared(err)
-}
-
+// declared returns the catalog ID of err, or a failure if the error is not in the catalog or
+// not declared in the contract's raises.
 func (c *Contract) declared(err error) (string, error) {
 	code := ErrorCode(err)
 	id, ok := c.spec.ErrorIDFor(code)

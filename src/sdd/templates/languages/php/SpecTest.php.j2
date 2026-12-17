@@ -12,7 +12,8 @@ use Sdd\Spec;
 
 /**
  * Spec tests: generated from spec/ by sdd, plus the requirement tests below.
- * `vendor/bin/phpunit` runs them. Rules for writing them: `sdd guide`.
+ * `vendor/bin/phpunit` runs them: sdd sees what the code does outside the program, and compares
+ * that with the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
  */
 final class SpecTest extends SpecTestCase
 {
@@ -22,7 +23,9 @@ final class SpecTest extends SpecTestCase
             ->specs(['spec'])
             ->strict()
             // Bindings: how the tests generated from the spec call the code.
-            ->rule('BR-001', fn (Row $row) => Greeting::greet(['name' => $row->get('name')]));
+            ->rule('BR-001', fn (Row $row) => self::inNewDirectory(
+                fn (string $directory) => Greeting::greet(['name' => $row->get('name')], $directory),
+            ));
     }
 
     // Requirement tests.
@@ -30,23 +33,33 @@ final class SpecTest extends SpecTestCase
     #[Spec('FR-001')]
     public function testGreetAPersonByName(): void
     {
-        $events = new FakeEvents($this->effects());
-
-        $greeting = $this->contract('greet')
-            ->call(['name' => 'Ada'], fn (array $request) => Greeting::greet($request, $events));
+        $greeting = self::inNewDirectory(
+            fn (string $directory) => $this->contract('greet')->in($directory)
+                ->call(['name' => 'Ada'], fn (array $request) => Greeting::greet($request, $directory)),
+        );
 
         self::assertSame('Hello, Ada!', $greeting['message']);
-        $this->effects()->verify();
     }
 
     #[Spec('FR-002')]
     public function testABlankNameIsRejected(): void
     {
-        $events = new FakeEvents($this->effects());
+        self::inNewDirectory(
+            fn (string $directory) => $this->contract('greet')->in($directory)
+                ->expectError('ERR-001', ['name' => '   '], fn (array $request) => Greeting::greet($request, $directory)),
+        );
+    }
 
-        $this->contract('greet')
-            ->expectError('ERR-001', ['name' => '   '], fn (array $request) => Greeting::greet($request, $events));
-
-        $this->effects()->verify();
+    /** Gives `$use` a new directory, and deletes it afterwards. */
+    private static function inNewDirectory(\Closure $use): mixed
+    {
+        $directory = sys_get_temp_dir() . '/greeting-' . bin2hex(random_bytes(6));
+        mkdir($directory);
+        try {
+            return $use($directory);
+        } finally {
+            array_map('unlink', glob("{$directory}/*") ?: []);
+            rmdir($directory);
+        }
     }
 }

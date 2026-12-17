@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <!-- .NET runtime for sdd specs: generated tests, effects recorder, contract guard,
+  <!-- .NET runtime for sdd specs: generated tests, contract guards, what `sdd test` saw,
        coverage. Reference it from a test project (ProjectReference to this file) and
-       subclass Sdd.SpecFixture. Its own tests are in tests/ (`dotnet test tests`). -->
+       subclass Sdd.SpecFixture. Its own tests are in tests/ (`dotnet test tests` under `sdd test`). -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>

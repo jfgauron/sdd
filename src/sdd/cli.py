@@ -1,8 +1,9 @@
-"""Command line: `sdd init | new | validate | context | render | schema | guide`."""
+"""Command line: `sdd init | new | validate | context | render | schema | guide | ...`."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from importlib import resources
@@ -10,11 +11,12 @@ from pathlib import Path
 
 from . import __version__
 from .context import known_ids, slice_spec, to_yaml
+from .contracts import KINDS
 from .languages import detect as detect_language
 from .languages import get as get_language
 from .languages import languages
 from .loader import SpecError, discover, load_spec
-from .render import render_all, render_markdown, render_new_spec
+from .render import render_all, render_markdown, render_new_spec, render_template
 from .schema import spec_json_schema_text
 
 
@@ -41,6 +43,12 @@ def main(argv: list[str] | None = None) -> int:
 
     new = sub.add_parser("new", help="Create a skeleton spec for a feature.")
     new.add_argument("feature", help="Feature name in kebab-case, e.g. order-placement.")
+    new.add_argument(
+        "--kind",
+        choices=list(KINDS),
+        required=True,
+        help="Who uses the feature, and how. " + "; ".join(f"{k}: {v}" for k, v in KINDS.items()),
+    )
     new.add_argument("-d", "--dir", type=Path, default=Path("spec"), help="Target directory.")
     new.add_argument("--title", help="Human title (default: derived from the feature name).")
     new.add_argument("--force", action="store_true", help="Overwrite an existing file.")
@@ -78,6 +86,22 @@ def main(argv: list[str] | None = None) -> int:
     export.add_argument("-o", "--out", type=Path, help="Output file (default: stdout).")
     export.set_defaults(func=_export)
 
+    exchange = sub.add_parser(
+        "exchange",
+        help="Use an interface and judge its answer, as JSON (used by the language runtimes).",
+    )
+    exchange.add_argument("paths", nargs="*", type=Path, help="Spec files or directories.")
+    exchange.set_defaults(func=_exchange)
+
+    test = sub.add_parser(
+        "test",
+        help="Run the tests, and see every side effect of the tested code.",
+        description="Runs the test command of the project's language, or the one after `--`.",
+    )
+    test.add_argument("--wiring", type=Path, help="Default: tests/wiring.yaml or wiring.yaml.")
+    test.add_argument("words", nargs="*", metavar="-- command", help="The test command.")
+    test.set_defaults(func=_test)
+
     guide = sub.add_parser("guide", help="Print the spec authoring guide (for people and LLMs).")
     guide.add_argument(
         "--language",
@@ -93,6 +117,9 @@ def main(argv: list[str] | None = None) -> int:
     except SpecError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    except OSError as exc:  # for example, no permission to write in the directory
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 def _init(args: argparse.Namespace) -> int:
@@ -114,7 +141,7 @@ def _init(args: argparse.Namespace) -> int:
     print(
         f"\nCreated {lang.title} project '{name}' in {target}. It is self-contained.\n"
         "Next: open it in VS Code, choose 'Reopen in Container', then run "
-        f"`{lang.test_command}`."
+        "`sdd test`."
     )
     return 0
 
@@ -143,8 +170,13 @@ def _new(args: argparse.Namespace) -> int:
         return 1
     title = args.title or args.feature.replace("-", " ").capitalize()
     args.dir.mkdir(parents=True, exist_ok=True)
-    path.write_text(render_new_spec(args.feature, title, path.as_posix()), encoding="utf-8")
+    text = render_new_spec(args.feature, title, path.as_posix(), args.kind)
+    path.write_text(text, encoding="utf-8")
     print(f"wrote {path}")
+    proto = path.with_name(f"{args.feature.replace('-', '_')}.proto")
+    if args.kind == "grpc" and not proto.exists():
+        proto.write_text(render_template("new.proto.j2"), encoding="utf-8")
+        print(f"wrote {proto}")
     return 0
 
 
@@ -184,6 +216,33 @@ def _export(args: argparse.Namespace) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(text, encoding="utf-8")
     return 0
+
+
+def _exchange(args: argparse.Namespace) -> int:
+    from .exchange import answer
+
+    loaded = [(path, load_spec(path)) for path in discover(args.paths)]
+    specs = {spec.feature: (path, spec) for path, spec in loaded}
+    json.dump(answer(specs, json.load(sys.stdin)), sys.stdout, ensure_ascii=False)
+    return 0
+
+
+def _test(args: argparse.Namespace) -> int:
+    from .session import run
+    from .wiring import WiringError, find_wiring, load_wiring
+
+    words = args.words
+    if not words:
+        lang = detect_language(Path.cwd())
+        if lang is None:
+            print("error: give the test command: sdd test -- <command>", file=sys.stderr)
+            return 2
+        words = ["sh", "-c", lang.test_command]
+    try:
+        return run(words, load_wiring(args.wiring) if args.wiring else find_wiring(Path.cwd()))
+    except WiringError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 def _validate(args: argparse.Namespace) -> int:

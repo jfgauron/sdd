@@ -2,11 +2,6 @@
 
 namespace {{ pascal }};
 
-public interface IEvents
-{
-    void Publish(string name);
-}
-
 public sealed record GreetRequest(string Name);
 
 public sealed record Greeting(string Message);
@@ -19,14 +14,15 @@ public sealed class GreetingException(string code, string message) : Exception(m
 
 public static class Greeter
 {
-    public static Greeting Greet(GreetRequest request, IEvents? events = null)
+    /// <summary>Greets someone, and adds the name to greetings.log in the directory.</summary>
+    public static Greeting Greet(GreetRequest request, string directory)
     {
         var name = request.Name.Trim();
         if (name.Length == 0)
         {
             throw new GreetingException("EMPTY_NAME", "the name is blank");
         }
-        events?.Publish("Greeted");
+        File.AppendAllText(Path.Combine(directory, "greetings.log"), name + "\n");
         return new Greeting($"Hello, {name}!");
     }
 }

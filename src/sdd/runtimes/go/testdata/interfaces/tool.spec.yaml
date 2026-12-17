@@ -1,0 +1,68 @@
+feature: tool
+title: Tool
+summary: A command, an event and a file for the runtime's own tests.
+errors:
+  ERR-001: {title: Bad word, code: BAD_WORD, when: The word is "bad".}
+  ERR-002: {title: Not allowed, code: NOT_ALLOWED, when: The user is a guest.}
+contracts:
+  greet:
+    kind: cli
+    description: Greets someone.
+    command: testdata/interfaces/greet.sh
+    arguments:
+      name: {type: string, required: true}
+    environment:
+      GREETING: {type: string}
+      LOG: {type: string}
+    error_code: /stderr
+    outcomes:
+      0: {stdout: {pattern: "^[A-Z][a-z]+, .+!$"}, stderr: empty}
+      1: {stdout: empty, errors: [ERR-001, ERR-002]}
+      2: {stdout: empty, stderr: {contains: "usage:"}, invalid_input: true}
+  word_said:
+    kind: event
+    description: Someone said a word.
+    channel: words
+    direction: consumed
+    payload:
+      type: object
+      required: [word]
+      properties: {word: {type: string}}
+    outcomes:
+      accepted: {}
+      rejected: {errors: [ERR-001], invalid_input: true}
+  word_list:
+    kind: file
+    description: The words.
+    path: words.json
+    direction: written
+    format: json
+    content: {type: array, items: {type: string}}
+rules:
+  BR-001:
+    title: Greetings
+    description: What greet.sh prints for a name.
+    inputs: [name]
+    outputs: [printed]
+    decision_table: [{name: Ada, printed: "Hello, Ada!"}]
+requirements:
+  FR-001:
+    title: Greet someone
+    contract: greet
+    description: Greets someone by name.
+    scenarios: [{given: nothing, when: greet.sh Ada is run, then: 'it prints "Hello, Ada!"'}]
+  FR-002:
+    title: Take in a word
+    contract: word_said
+    description: Adds the word to the list.
+    scenarios: [{given: an empty list, when: the word "hi" is said, then: the list is hi}]
+  FR-003:
+    title: Keep a log
+    contract: greet
+    description: With LOG, the name is kept in a file.
+    scenarios: [{given: LOG is 1, when: greet.sh Ada is run, then: log/Ada.txt is there}]
+    side_effects:
+      files: {created: ["log/*.txt"]}
+security:
+  authz: {user: [greet], guest: []}
+  denied_error: ERR-002

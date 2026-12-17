@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <!-- The runtime's own tests, on fixtures/calc.spec.yaml (read through `sdd export`,
-       so the sdd CLI must be installed). Run with `dotnet test tests`. -->
+       so the sdd CLI must be installed). Run with `dotnet test tests` under `sdd test`. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>

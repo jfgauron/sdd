@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -124,13 +125,12 @@ def test_devcontainer(lang, project):
     config = json.loads((project / ".devcontainer" / "devcontainer.json").read_text())
     assert "mounts" not in config
     assert config["postCreateCommand"].startswith(f"pip install ./{lang.vendor_dir} && ")
-    if lang.installer:
-        assert config["build"] == {"dockerfile": "Dockerfile"}
-        dockerfile = (project / ".devcontainer" / "Dockerfile").read_text()
-        assert f"FROM {BASE_IMAGE}" in dockerfile
-        assert (project / ".devcontainer" / "install-toolchain.sh").is_file()
-    else:
-        assert config["image"]
+    assert config["build"] == {"dockerfile": "Dockerfile"}
+    dockerfile = (project / ".devcontainer" / "Dockerfile").read_text()
+    assert f"FROM {BASE_IMAGE}" in dockerfile
+    assert " strace " in dockerfile, "`sdd test` needs it"
+    installer = project / ".devcontainer" / "install-toolchain.sh"
+    assert installer.is_file() == bool(lang.installer)
 
 
 @param
@@ -177,15 +177,43 @@ def test_runtime_passes_its_own_tests(lang, tmp_path):
     needs_toolchain(lang)
     copy = tmp_path / lang.runtime
     shutil.copytree(RUNTIMES / lang.runtime, copy, ignore=BUILD_OUTPUT)
-    result = run(lang.runtime_test, copy, lang)
+    result = run(f"sdd test -- sh -c {shlex.quote(lang.runtime_test)}", copy, lang)
     assert result.returncode == 0, output(result)
 
 
 @param
 def test_project_passes_its_own_strict_suite(lang, prepared):
+    """The usual command of the language looks at the side effects by itself."""
     result = run(lang.test_command, prepared, lang)
     assert result.returncode == 0, output(result)
     assert COVERAGE in result.stdout + result.stderr, output(result)
+
+
+@param
+def test_project_passes_with_sdd_test(lang, prepared):
+    result = run("sdd test", prepared, lang)
+    assert result.returncode == 0, output(result)
+    assert COVERAGE in result.stdout + result.stderr, output(result)
+
+
+@param
+def test_side_effects_are_unproven_when_nobody_looks(lang, prepared):
+    result = run(f"export SDD_UNSEEN='nobody saw it'; {lang.test_command}", prepared, lang)
+    text = result.stdout + result.stderr
+    assert result.returncode != 0, output(result)
+    assert "unproven FR-001" in text and "nobody saw" in text, output(result)
+
+
+@param
+def test_project_fails_when_code_does_something_undeclared(lang, prepared, tmp_path):
+    broken = tmp_path / "broken"
+    shutil.copytree(prepared, broken, symlinks=True)
+    source = broken / lang.example_source.format(package="billing_service")
+    source.write_text(source.read_text().replace("greetings.log", "other.log"))
+    result = run(lang.test_command, broken, lang)
+    text = result.stdout + result.stderr
+    assert result.returncode != 0, output(result)
+    assert "undeclared created file `other.log`" in text, output(result)
 
 
 @param
@@ -203,7 +231,7 @@ def test_project_fails_when_code_breaks_the_spec(lang, prepared, tmp_path):
     text = source.read_text()
     assert "Hello, " in text
     source.write_text(text.replace("Hello, ", "Hi, "))
-    result = run(lang.test_command, broken, lang)
+    result = run("sdd test", broken, lang)
     assert result.returncode != 0, output(result)
     assert "Hi, Ada!" in result.stdout + result.stderr, output(result)
 
@@ -216,26 +244,32 @@ csharp = pytest.mark.parametrize(
 
 
 @csharp
-def test_csharp_strict_failure_is_a_failing_test(lang, prepared, tmp_path):
-    """`dotnet test` counts test cases only: strict mode fails the `sdd::coverage` case."""
+@pytest.mark.parametrize("parallel", ["", "All", "Children", "Self"])
+def test_csharp_strict_failure_is_a_failing_test(lang, prepared, tmp_path, parallel):
+    """`dotnet test` counts test cases only: strict mode fails the one that ends last."""
     uncovered = tmp_path / "uncovered"
     shutil.copytree(prepared, uncovered, symlinks=True)
     tests = uncovered / "tests" / "SpecTests.cs"
     text = tests.read_text()
     assert '.Test("FR-002", ABlankNameIsRejected)' in text
-    tests.write_text(text.replace('\n        .Test("FR-002", ABlankNameIsRejected)', ""))
-    result = run(lang.test_command, uncovered, lang)
+    text = text.replace('\n        .Test("FR-002", ABlankNameIsRejected)', "")
+    if parallel:
+        fixture = "public class SpecTests"
+        text = text.replace(fixture, f"[Parallelizable(ParallelScope.{parallel})]\n{fixture}")
+    tests.write_text(text)
+    result = run("sdd test", uncovered, lang)
     text = result.stdout + result.stderr
     assert result.returncode != 0, output(result)
     assert "Failed!" in text and "Passed!" not in text, output(result)
-    assert "Failed sdd::coverage" in text, output(result)
+    if not parallel:
+        assert "Failed sdd::coverage" in text, output(result)
     assert "greeting: 2/3 spec items covered" in text, output(result)
     assert "strict: some spec items are not covered" in text, output(result)
 
 
 @csharp
 def test_csharp_filtered_run_reports_coverage_without_strict(lang, prepared):
-    result = run(f'{lang.test_command} --filter "Name~BR-001"', prepared, lang)
+    result = run(f'sdd test -- {lang.test_command} --filter "Name~BR-001"', prepared, lang)
     text = result.stdout + result.stderr
     assert result.returncode == 0, output(result)
     assert "sdd::coverage" not in text, output(result)

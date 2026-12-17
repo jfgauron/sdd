@@ -30,3 +30,10 @@ def test_render_then_check(tmp_path):
 def test_committed_json_schema_is_current():
     # If this fails, run: sdd schema -o schema/spec.schema.json
     assert main(["schema", "--check", "-o", str(ROOT / "schema" / "spec.schema.json")]) == 0
+
+
+def test_a_system_error_is_one_message(tmp_path, capsys):
+    tmp_path.chmod(0o500)
+    assert main(["init", str(tmp_path), "--name", "demo"]) == 1
+    tmp_path.chmod(0o700)
+    assert capsys.readouterr().err.startswith("error: ")

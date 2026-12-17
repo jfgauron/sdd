@@ -42,42 +42,26 @@ std::optional<double> number(const ordered& object, const char* key) {
   return it->get<double>();
 }
 
-// A positive integer, or null for "at least once" (the spec's `any`).
-Count count(const ordered& object) {
-  auto it = object.find("count");
-  if (it == object.end()) return 1;
-  if (it->is_null()) return std::nullopt;
-  return it->get<std::int64_t>();
-}
-
-SideEffects side_effects(const ordered& value) {
-  SideEffects out;
-  for (const auto& [table, change] : member(value, "db").items())
-    out.db.emplace_back(table, json(change));
-  for (const auto& event : member(value, "events")) {
-    out.events.push_back({text(event, "name"), count(event)});
-  }
-  for (const auto& call : member(value, "external_calls")) {
-    out.external_calls.push_back({text(call, "service"), text(call, "operation"), count(call)});
-  }
-  out.cache_set = strings(member(value, "cache_set"));
-  out.cache_invalidated = strings(member(value, "cache_invalidated"));
-  return out;
-}
-
 Spec spec(const std::string& source, const ordered& doc) {
   Spec s;
   s.source = source;
   s.feature = text(doc, "feature");
   s.title = text(doc, "title");
   for (const auto& [id, req] : member(doc, "requirements").items()) {
-    Requirement r{id, text(req, "title"), std::nullopt};
+    Requirement r{id, text(req, "title"), text(req, "contract")};
     auto it = req.find("side_effects");
-    if (it != req.end() && !it->is_null()) r.side_effects = side_effects(*it);
+    r.side_effects = it != req.end() && !it->is_null();
     s.requirements.push_back(std::move(r));
   }
   for (const auto& [name, c] : member(doc, "contracts").items()) {
-    Contract contract{name, json(member(c, "input")), std::nullopt, strings(member(c, "raises"))};
+    Contract contract;
+    contract.name = name;
+    contract.kind = text(c, "kind");
+    contract.mode = text(c, "mode");
+    contract.outcomes = strings(member(c, "outcomes"));
+    contract.roles = c.value("roles", false);
+    contract.input = json(member(c, "input"));
+    contract.raises = strings(member(c, "raises"));
     auto it = c.find("output");
     if (it != c.end() && !it->is_null()) contract.output = json(*it);
     s.contracts.push_back(std::move(contract));

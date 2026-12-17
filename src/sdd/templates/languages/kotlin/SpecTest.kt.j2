@@ -1,41 +1,41 @@
 // Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-// `mvn test` runs them. Rules for writing them: `sdd guide`.
+// `mvn test` runs them: sdd sees what the code does outside the program, and compares that with
+// the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
 package {{ package }}
 
-import {{ package }}.greeting.Events
 import {{ package }}.greeting.GreetRequest
 import {{ package }}.greeting.greet
 import org.junit.jupiter.api.DynamicNode
 import org.junit.jupiter.api.TestFactory
-import sdd.Effects
+import org.junit.jupiter.api.io.TempDir
 import sdd.Runner
 import sdd.TestContext
+import java.nio.file.Path
 import java.util.stream.Stream
+import kotlin.io.path.createTempDirectory
 import kotlin.test.assertEquals
 
-/** Test double that reports to the sdd effects recorder. */
-class FakeEvents(private val effects: Effects) : Events {
-    override fun publish(name: String) = effects.event(name)
-}
-
 class SpecTest {
-    private fun greetAPersonByName(ctx: TestContext) {
-        val events = FakeEvents(ctx.effects())
-        val request = GreetRequest(name = "Ada")
+    @TempDir
+    lateinit var temporary: Path
 
-        val greeting = ctx.contract("greet").call(request) { greet(it, events) }
+    /** Where the code of one test writes. */
+    private fun newDirectory(): Path = createTempDirectory(temporary, "greeting")
+
+    private fun greetAPersonByName(ctx: TestContext) {
+        val directory = newDirectory()
+
+        val greeting = ctx.contract("greet").directory(directory)
+            .call(GreetRequest(name = "Ada")) { greet(it, directory) }
 
         assertEquals("Hello, Ada!", greeting.message)
-        ctx.effects().verify()
     }
 
     private fun aBlankNameIsRejected(ctx: TestContext) {
-        val events = FakeEvents(ctx.effects())
-        val request = GreetRequest(name = "   ")
+        val directory = newDirectory()
 
-        ctx.contract("greet").expectError("ERR-001", request) { greet(it, events) }
-
-        ctx.effects().verify()
+        ctx.contract("greet").directory(directory)
+            .expectError("ERR-001", GreetRequest(name = "   ")) { greet(it, directory) }
     }
 
     @TestFactory
@@ -45,7 +45,7 @@ class SpecTest {
             .strict(true)
             // Bindings: how the tests generated from the spec call the code.
             .rule("BR-001") { row ->
-                mapOf("message" to greet(GreetRequest(row.getString("name"))).message)
+                mapOf("message" to greet(GreetRequest(row.getString("name")), newDirectory()).message)
             }
             // Requirement tests.
             .test("FR-001", "greetAPersonByName", ::greetAPersonByName)

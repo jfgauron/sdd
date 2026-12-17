@@ -11,22 +11,126 @@ use Sdd\Ir\Spec;
  * The tests generated from the specs and the coverage they give, once every binding
  * and test is resolved (see Runner::plan()).
  *
- * A coverage key is [feature, kind, name]; kind is requirement | rule | state |
- * performance | authorization.
+ * A coverage key is [feature, kind, name]; kind is requirement | outcome | rule |
+ * state | performance | authorization.
  */
 final class Plan
 {
-    /** @var array<string, array{keys: list<array{string, string, string}>, body: ?\Closure, skip: ?string}> */
+    /** @var array<string, array{keys: list<array{string, string, string}>, body: ?\Closure, skip: ?string, requirements?: list<string>, feature: ?int}> */
     public array $cases = [];
 
-    /** @var array<string, array{keys: list<array{string, string, string}>, requirement: ?string, requirements: list<string>, feature: ?int}> */
+    /** @var array<string, array{keys: list<array{string, string, string}>, requirements: list<string>, feature: ?int}> */
     public array $methods = [];
+
+    /** What the running case gets. */
+    private ?TestContext $current = null;
+
+    /** @var array<string, array{string, string, string, string}> each use of a contract: [test, feature, contract, outcome or ''] */
+    private array $uses = [];
+    /** @var array<string, true> "{test}\0{feature}:{requirement}": its side effects are the declared ones */
+    private array $proven = [];
+    /** @var array<string, string> the same key => why nobody knows that */
+    private array $unproven = [];
 
     public function __construct(
         public readonly Index $index,
         public readonly bool $strict,
-        private readonly int $perfRuns = 30,
+        private readonly int $perfRuns,
+        private readonly Cli $cli,
     ) {
+    }
+
+    /** Run a case that has a body, then ask sdd what it saw. */
+    public function run(string $case): void
+    {
+        $test = $this->cases[$case];
+        $talk = $this->talk($case, $test['requirements'] ?? []);
+        $this->current = new TestContext($this, $talk, $test['feature']);
+        try {
+            ($test['body'])($this->current, $talk);
+        } catch (\Throwable $error) {
+            $talk->abandon();
+            throw $error;
+        } finally {
+            $this->current = null;
+        }
+        $this->finish($talk);
+    }
+
+    public function current(): ?TestContext
+    {
+        return $this->current;
+    }
+
+    /** @param list<string> $requirements */
+    public function talk(string $test, array $requirements): Talk
+    {
+        return new Talk($test, $requirements, $this->cli);
+    }
+
+    /** The test of `$talk` passed: keep what it proved. A problem that sdd saw fails it. */
+    public function finish(Talk $talk): void
+    {
+        $found = $talk->finish();
+        foreach ($found['proven'] as $requirement) {
+            $this->proven["{$talk->test}\0{$requirement}"] = true;
+        }
+        foreach ($found['unproven'] as $requirement => $why) {
+            $this->unproven["{$talk->test}\0{$requirement}"] = $why;
+        }
+        if ($found['problems'] !== []) {
+            throw new Failure(implode("\n", $found['problems']));
+        }
+    }
+
+    /**
+     * What the tests of this process showed, for the process that makes the report.
+     *
+     * @return array{array<string, mixed>, array<string, true>, array<string, string>}
+     */
+    public function shown(): array
+    {
+        return [$this->uses, $this->proven, $this->unproven];
+    }
+
+    /** @param array{array<string, mixed>, array<string, true>, array<string, string>} $shown */
+    public function addShown(array $shown): void
+    {
+        $this->uses += $shown[0];
+        $this->proven += $shown[1];
+        $this->unproven += $shown[2];
+    }
+
+    /** A contract guard for the test of `$talk`. `$prefer` is the spec that breaks ties. */
+    public function contract(string $name, ?int $prefer, Talk $talk): ContractGuard
+    {
+        [$spec, $id] = $this->findContract($name, $prefer);
+        return new ContractGuard($spec, $id, $this->recorder($talk->test, $spec->feature, $id), $talk);
+    }
+
+    public function interface(string $name, At $at, ?int $prefer, Talk $talk): InterfaceGuard
+    {
+        [$spec, $id] = $this->findContract($name, $prefer);
+        return new InterfaceGuard($spec, $id, $at, $this->recorder($talk->test, $spec->feature, $id), $talk);
+    }
+
+    /** @return array{Spec, string} */
+    private function findContract(string $name, ?int $prefer): array
+    {
+        try {
+            [$i, $id] = $this->index->resolveIn($name, 'contracts', $prefer);
+        } catch (ConfigurationError $e) {
+            throw new Failure($e->getMessage());
+        }
+        return [$this->index->spec($i), $id];
+    }
+
+    private function recorder(string $test, string $feature, string $contract): \Closure
+    {
+        return function (string $outcome = '') use ($test, $feature, $contract): void {
+            $use = [$test, $feature, $contract, $outcome];
+            $this->uses[implode("\0", $use)] = $use;
+        };
     }
 
     /** @param array<string, mixed> $bindings "{spec index}\0{id}" => binding */
@@ -40,6 +144,7 @@ final class Plan
                 foreach (array_keys($rule['decision_table']) as $r) {
                     $row = $r + 1;
                     $this->cases["{$feature}::{$ruleId}[{$row}]"] = [
+                        'feature' => $i,
                         'keys' => [[$feature, 'rule', $ruleId]],
                         'body' => $binding === null ? null
                             : fn () => self::checkRuleRow($spec, $ruleId, $row, $binding),
@@ -53,6 +158,7 @@ final class Plan
                 foreach (array_keys($definition['transitions']) as $source) {
                     $source = (string) $source;
                     $this->cases["{$feature}::{$machine}[{$source}]"] = [
+                        'feature' => $i,
                         'keys' => [[$feature, 'state', $machine]],
                         'body' => $binding === null ? null
                             : fn () => self::checkState($binding, $machine, $definition['transitions'], $source),
@@ -66,6 +172,7 @@ final class Plan
                 $binding = $perf["{$i}\0{$contract}"] ?? null;
                 $runs = $this->perfRuns;
                 $this->cases["{$feature}::{$contract}[performance]"] = [
+                    'feature' => $i,
                     'keys' => [[$feature, 'performance', $contract]],
                     'body' => $binding === null || !$latency ? null
                         : fn () => self::checkPerformance($contract, $budget, $binding, $runs),
@@ -73,19 +180,17 @@ final class Plan
                         : 'throughput budgets need a load test; only latency is checked here',
                 ];
             }
-            if ($spec->authz() !== []) {
-                foreach (array_keys($spec->section('contracts')) as $contract) {
-                    $contract = (string) $contract;
-                    $binding = $authz["{$i}\0{$contract}"] ?? null;
-                    foreach (array_keys($spec->authz()) as $role) {
-                        $role = (string) $role;
-                        $this->cases["{$feature}::{$contract}[as-{$role}]"] = [
-                            'keys' => [[$feature, 'authorization', $contract]],
-                            'body' => $binding === null ? null
-                                : fn () => self::checkAuthorization($spec, $contract, $role, $binding),
-                            'skip' => self::missingBinding('authorization', $contract),
-                        ];
-                    }
+            foreach ($spec->roleContracts() as $contract) {
+                $binding = $authz["{$i}\0{$contract}"] ?? null;
+                foreach (array_keys($spec->authz()) as $role) {
+                    $role = (string) $role;
+                    $this->cases["{$feature}::{$contract}[as-{$role}]"] = [
+                        'feature' => $i,
+                        'keys' => [[$feature, 'authorization', $contract]],
+                        'body' => $binding === null ? null
+                            : fn (TestContext $context, Talk $talk) => self::checkAuthorization($spec, $contract, $role, $binding, $context, $talk),
+                        'skip' => self::missingBinding('authorization', $contract),
+                    ];
                 }
             }
         }
@@ -94,16 +199,8 @@ final class Plan
     /** A test registered with Runner::test(), run as a generated case. */
     public function addTest(string $name, array $ids, \Closure $fn): void
     {
-        $method = $this->resolveTest($ids);
-        $this->cases[$name] = [
-            'keys' => $method['keys'],
-            'body' => function () use ($fn, $method): void {
-                $context = $this->context($method);
-                $fn($context);
-                $context->effects()->autoVerify($method['requirements']);
-            },
-            'skip' => null,
-        ];
+        $body = static fn (TestContext $context) => $fn($context);
+        $this->cases[$name] = ['body' => $body, 'skip' => null] + $this->resolveTest($ids);
     }
 
     /** A test run by PHPUnit itself (a method marked #[Spec]). */
@@ -114,7 +211,7 @@ final class Plan
 
     /**
      * @param list<string> $ids
-     * @return array{keys: list<array{string, string, string}>, requirement: ?string, requirements: list<string>, feature: ?int}
+     * @return array{keys: list<array{string, string, string}>, requirements: list<string>, feature: ?int}
      */
     private function resolveTest(array $ids): array
     {
@@ -135,30 +232,9 @@ final class Plan
         }
         return [
             'keys' => $keys,
-            'requirement' => count($requirements) === 1 ? $requirements[0] : null,
             'requirements' => $requirements,
             'feature' => $feature,
         ];
-    }
-
-    /**
-     * A fresh context (effects recorder, contract guards) for a requirement test.
-     *
-     * @param array{requirement: ?string, feature: ?int}|null $method
-     */
-    public function context(?array $method): TestContext
-    {
-        $index = $this->index;
-        $resolver = static function (string $reference) use ($index): array {
-            [$i, $id] = $index->resolveIn($reference, 'requirements');
-            $requirement = $index->spec($i)->section('requirements')[$id];
-            return [$id, $requirement['side_effects'] ?? null];
-        };
-        return new TestContext(
-            $this,
-            new Effects(\Closure::fromCallable($resolver), $method['requirement'] ?? null),
-            $method['feature'] ?? null,
-        );
     }
 
     // --- coverage ----------------------------------------------------------------
@@ -172,9 +248,16 @@ final class Plan
     public function report(array $outcomes, array $extraCovers, bool $testsFailed, bool $partial): Report
     {
         $covers = array_map(static fn (array $case) => $case['keys'], $this->cases) + $extraCovers;
+        $passing = static fn (string $test) => isset($outcomes[$test]) && $outcomes[$test]->status === Outcome::PASSED;
+        $uses = array_filter($this->uses, static fn (array $use) => $passing($use[0]));
         $lines = [];
         foreach ($this->coverageKeys() as $key) {
             $results = [];
+            foreach ($uses as [, $feature, $contract, $outcome]) {
+                if ($outcome !== '' && $key === [$feature, 'outcome', "{$contract}.{$outcome}"]) {
+                    $results[] = Outcome::passed();
+                }
+            }
             foreach ($covers as $test => $keys) {
                 if (in_array($key, $keys, true) && isset($outcomes[$test])) {
                     $results[] = $outcomes[$test];
@@ -184,6 +267,10 @@ final class Plan
             $passed = count(array_filter($results, static fn (Outcome $o) => $o->status === Outcome::PASSED));
             if ($failed > 0) {
                 [$status, $detail] = ['failed', "{$failed} failing test(s)"];
+            } elseif ($passed > 0 && ($unused = $this->unusedContract($key, $covers, $uses)) !== null) {
+                [$status, $detail] = ['unproven', "no passing test of it used `{$unused}` through sdd"];
+            } elseif ($passed > 0 && ($why = $this->whyUnproven($key, $covers, $passing)) !== null) {
+                [$status, $detail] = ['unproven', $why];
             } elseif ($passed > 0) {
                 [$status, $detail] = ['passed', count($results) . ' test(s)'];
             } elseif ($results !== [] && $results[0]->status === Outcome::SKIPPED) {
@@ -204,21 +291,87 @@ final class Plan
         );
     }
 
+    /**
+     * The contract of a requirement when none of its passing tests used it.
+     *
+     * @param array{string, string, string} $key
+     * @param array<string, list<array{string, string, string}>> $covers test name => keys
+     * @param array<string, array{string, string, string, string}> $uses the uses by passing tests
+     */
+    private function unusedContract(array $key, array $covers, array $uses): ?string
+    {
+        [$feature, $kind, $name] = $key;
+        if ($kind !== 'requirement') {
+            return null;
+        }
+        $contract = $this->featureSpec($feature)->section('requirements')[$name]['contract'] ?? null;
+        foreach ($uses as [$test, $usedIn, $used]) {
+            if ($usedIn === $feature && $used === $contract && in_array($key, $covers[$test] ?? [], true)) {
+                return null;
+            }
+        }
+        return $contract;
+    }
+
+    /**
+     * Why nobody knows that the declared side effects of a requirement are the real ones, or null.
+     *
+     * @param array{string, string, string} $key
+     * @param array<string, list<array{string, string, string}>> $covers test name => keys
+     * @param \Closure(string): bool $passing
+     */
+    private function whyUnproven(array $key, array $covers, \Closure $passing): ?string
+    {
+        [$feature, $kind, $name] = $key;
+        if ($kind !== 'requirement'
+            || !isset($this->featureSpec($feature)->section('requirements')[$name]['side_effects'])) {
+            return null;
+        }
+        $why = 'no passing test of it used a contract';
+        foreach ($covers as $test => $keys) {
+            if (!$passing((string) $test) || !in_array($key, $keys, true)) {
+                continue;
+            }
+            $shown = "{$test}\0{$feature}:{$name}";
+            if (isset($this->proven[$shown])) {
+                return null;
+            }
+            $why = $this->unproven[$shown] ?? $why;
+        }
+        return 'its side effects are not proven: ' . (Talk::notSeen() ?? $why);
+    }
+
+    private function featureSpec(string $feature): Spec
+    {
+        foreach ($this->index->specs as $spec) {
+            if ($spec->feature === $feature) {
+                return $spec;
+            }
+        }
+        throw new \LogicException("unknown feature {$feature}");
+    }
+
     /** @return list<array{string, string, string}> */
     private function coverageKeys(): array
     {
         $keys = [];
         foreach ($this->index->specs as $spec) {
             $f = $spec->feature;
-            foreach (['requirements' => 'requirement', 'rules' => 'rule', 'states' => 'state', 'performance' => 'performance'] as $section => $kind) {
+            foreach (array_keys($spec->section('requirements')) as $name) {
+                $keys[] = [$f, 'requirement', (string) $name];
+            }
+            foreach ($spec->section('contracts') as $name => $contract) {
+                foreach ($contract['outcomes'] as $outcome) {
+                    $keys[] = [$f, 'outcome', "{$name}.{$outcome}"];
+                }
+            }
+            foreach (['rules' => 'rule', 'states' => 'state', 'performance' => 'performance'] as $section => $kind) {
                 foreach (array_keys($spec->section($section)) as $name) {
                     $keys[] = [$f, $kind, (string) $name];
                 }
             }
-            if ($spec->authz() !== []) {
-                foreach (array_keys($spec->section('contracts')) as $name) {
-                    $keys[] = [$f, 'authorization', (string) $name];
-                }
+            foreach ($spec->roleContracts() as $name) {
+                $keys[] = [$f, 'authorization', $name];
             }
         }
         return $keys;
@@ -227,15 +380,10 @@ final class Plan
     private function label(array $key): string
     {
         [$feature, $kind, $name] = $key;
-        $spec = null;
-        foreach ($this->index->specs as $s) {
-            if ($s->feature === $feature) {
-                $spec = $s;
-                break;
-            }
-        }
+        $spec = $this->featureSpec($feature);
         return match ($kind) {
             'requirement' => "{$name} " . $spec->section('requirements')[$name]['title'],
+            'outcome' => vsprintf('outcome %2$s of `%1$s`', explode('.', $name, 2)),
             'rule' => "{$name} " . $spec->section('rules')[$name]['title'],
             'state' => "state machine `{$name}`",
             'authorization' => "authorization for `{$name}`",
@@ -248,6 +396,7 @@ final class Plan
         [, $kind, $name] = $key;
         return match ($kind) {
             'requirement' => "no test marked #[Spec('{$name}')]",
+            'outcome' => 'no passing test saw it',
             'rule' => self::missingBinding('rule', $name),
             'state' => self::missingBinding('stateMachine', $name),
             'authorization' => self::missingBinding('authorization', $name),
@@ -400,14 +549,22 @@ final class Plan
         }
     }
 
-    private static function checkAuthorization(Spec $spec, string $contract, string $role, \Closure $fn): void
-    {
+    private static function checkAuthorization(
+        Spec $spec,
+        string $contract,
+        string $role,
+        \Closure $fn,
+        TestContext $context,
+        Talk $talk,
+    ): void {
         $allowed = in_array($contract, $spec->authz()[$role] ?? [], true);
         $denied = $spec->deniedError();
         $denial = $denied !== null ? "{$denied} ({$spec->errorCode($denied)})" : 'an error';
-        $effects = new Effects();
         try {
-            $fn($role, $effects);
+            $result = $fn($role, $context);
+            if ($result instanceof Answer && $result->exception !== null) {
+                throw $result->exception;
+            }
         } catch (\Throwable $error) {
             if (!ErrorCode::isDomainError($error)) {
                 throw $error;
@@ -422,12 +579,10 @@ final class Plan
             if ($allowed) {
                 throw new Failure("role `{$role}` may call `{$contract}`, but was denied");
             }
-            $problems = Effects::compare([], $effects->recorded());
-            if ($problems !== []) {
-                throw new Failure(
-                    "role `{$role}` was refused `{$contract}`, but the refused call had side effects:\n  - "
-                    . implode("\n  - ", $problems),
-                );
+            $talk->deny();
+            if (Talk::notSeen() === null && !$talk->isUsed()) {
+                throw new Failure("nobody saw what the refused call of `{$contract}` did: "
+                    . 'the binding must use the contract through its $ctx');
             }
             return;
         }

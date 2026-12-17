@@ -1,5 +1,5 @@
 // End-to-end tests of the runner on fixtures/calc.spec.yaml (read through `sdd export`,
-// so the sdd CLI must be installed).
+// so the sdd CLI must be installed). Run them with `sdd test -- dotnet test tests`.
 
 using NUnit.Framework;
 
@@ -30,7 +30,8 @@ public class DoorMachine(bool allowSame) : IStateMachine<Door>
 
 public static class Calc
 {
-    public static long Add(long a, long b, Effects? events, string role)
+    /// <summary>Writes added.log in the directory, if there is one.</summary>
+    public static long Add(long a, long b, string? directory, string role)
     {
         if (role != "user")
         {
@@ -40,9 +41,14 @@ public static class Calc
         {
             throw new SpecError("TOO_BIG");
         }
-        events?.Event("Added");
+        if (directory is not null)
+        {
+            Write(directory, "added.log");
+        }
         return a + b;
     }
+
+    public static void Write(string directory, string name) => File.WriteAllText(Path.Combine(directory, name), "x");
 
     public static string Sign(long n) => n switch
     {
@@ -61,7 +67,7 @@ public static class Calc
         }
     }
 
-    public static Runner Base() => new Runner().Specs("tests/fixtures").Strict().PerfRuns(5);
+    public static Runner Base() => new Runner().Specs("tests/fixtures/calc.spec.yaml").Strict().PerfRuns(5);
 
     public static Runner WithRule(this Runner r) =>
         r.Rule("BR-001", row => new { sign = Sign(row.Get<long>("n")) });
@@ -70,34 +76,104 @@ public static class Calc
 
     public static Runner WithPerf(this Runner r) => r.Performance("add", () => () => Add(1, 2, null, "user"));
 
-    public static Runner WithAuthz(this Runner r) =>
-        r.Authorization("add", (role, effects) => Add(1, 2, effects, role));
-
-    public static Runner WithTest(this Runner r) => r.Test("FR-001", "add_numbers", ctx =>
+    /// <summary>Calls f through the contract `add`, in a new directory.</summary>
+    public static long AddAs(SpecContext ctx, Func<string, long> f)
     {
-        var sum = ctx.Contract("add").Call(new AddInput(1, 2), i => Add(i.A, i.B, ctx.Effects, "user"));
-        Check(sum == 3, $"expected 3, got {sum}");
-        ctx.Effects.Verify();
-    });
-
-    public static Runner WithOthers(this Runner r) => r
-        .Test("FR-002", "tick", ctx =>
+        var directory = Directory.CreateTempSubdirectory("sdd").FullName;
+        try
         {
-            ctx.Effects.Call("clock", "read");
-            ctx.Effects.Call("clock", "read");
-            ctx.Effects.Event("Ticked");
-            ctx.Effects.Event("Ticked");
-        })
-        .Test("FR-003", "describe", _ => Check(Add(1, 2, null, "user") == 3, "expected 3"));
+            return ctx.Contract("add", directory).Call(new AddInput(1, 2), _ => f(directory));
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    public static Runner WithAuthz(this Runner r) =>
+        r.Authorization("add", (role, ctx) => AddAs(ctx, directory => Add(1, 2, directory, role)));
+
+    public static void Adds(SpecContext ctx)
+    {
+        var sum = AddAs(ctx, directory => Add(1, 2, directory, "user"));
+        Check(sum == 3, $"expected 3, got {sum}");
+    }
+
+    public static Runner WithTest(this Runner r) => r.Test("FR-001", "add_numbers", Adds);
 
     /// <summary>Everything bound except FR-001's test.</summary>
-    public static Runner Bound() => Base().WithRule().WithDoor().WithPerf().WithAuthz().WithOthers();
+    public static Runner Bound() => Base().WithRule().WithDoor().WithPerf().WithAuthz();
 
     public static Runner Complete() => Bound().WithTest();
 }
 
 /// <summary>The NUnit integration on the complete calc bindings: every case passes, strict holds.</summary>
 public class CalcSpecs : SpecFixture<CalcSpecs>
+{
+    protected override Runner Configure(Runner runner) => Calc.Complete();
+}
+
+/// <summary>
+/// The same with NUnit's parallel tests. sdd sees the functions apart, also from rules that write files
+/// at the same time, and `sdd::coverage` comes last.
+/// </summary>
+[Parallelizable(ParallelScope.All)]
+public class ParallelSpecs : SpecFixture<ParallelSpecs>
+{
+    private static volatile bool _slowEnded;
+
+    [TearDown]
+    public void CoverageComesLast()
+    {
+        if (TestContext.CurrentContext.Test.Name == "sdd::coverage")
+        {
+            Assert.That(_slowEnded, Is.True);
+        }
+    }
+
+    protected override Runner Configure(Runner runner)
+    {
+        runner = Calc.Base().WithDoor().WithPerf().WithAuthz().WithTest().Rule("BR-001", row =>
+        {
+            var directory = Directory.CreateTempSubdirectory("sdd").FullName;
+            Calc.Write(directory, "rule");
+            Thread.Sleep(5);
+            Directory.Delete(directory, recursive: true);
+            return new { sign = Calc.Sign(row.Get<long>("n")) };
+        });
+        for (var n = 0; n < 40; n++)
+        {
+            runner.Test("FR-001", $"parallel_{n}", Calc.Adds);
+        }
+        return runner
+            .Test("BR-001", "slow", _ =>
+            {
+                Thread.Sleep(500);
+                _slowEnded = true;
+            });
+    }
+}
+
+/// <summary>
+/// Tests that do not use functions run at the same time. These wait for each other, so no other fixture
+/// runs beside them: its functions, which run alone, could keep every thread of NUnit.
+/// </summary>
+[Parallelizable(ParallelScope.Children)]
+public class TestsThatMeet : SpecFixture<TestsThatMeet>
+{
+    private static readonly Barrier Together = new(2);
+
+    protected override Runner Configure(Runner runner) => Calc.Base().Strict(false)
+        .Test("BR-001", "together_1", Meet)
+        .Test("BR-001", "together_2", Meet);
+
+    private static void Meet(SpecContext ctx) =>
+        Calc.Check(Together.SignalAndWait(TimeSpan.FromSeconds(30)), "the other test did not run at the same time");
+}
+
+/// <summary>Another fixture beside it, whose tests have the same names.</summary>
+[Parallelizable(ParallelScope.All)]
+public class OtherParallelSpecs : SpecFixture<OtherParallelSpecs>
 {
     protected override Runner Configure(Runner runner) => Calc.Complete();
 }
@@ -119,10 +195,10 @@ public class RuntimeTests
         var report = Run(Calc.Complete());
         Assert.That(report.TestsFailed, Is.False, string.Join("\n", report.Outcomes));
         Assert.That(report.StrictFailed, Is.False);
-        Assert.That(report.Coverage, Has.Count.EqualTo(7));
+        Assert.That(report.Coverage, Has.Count.EqualTo(5));
         Assert.That(report.Coverage.All(l => l.Status == "passed"), string.Join("\n", report.Coverage));
-        // 3 tests + 4 rows + 2 states + 1 performance + 2 authorization cells
-        Assert.That(report.Outcomes, Has.Count.EqualTo(12));
+        // 1 test + 4 rows + 2 states + 1 performance + 2 authorization cells
+        Assert.That(report.Outcomes, Has.Count.EqualTo(10));
     }
 
     [Test]
@@ -130,13 +206,13 @@ public class RuntimeTests
     {
         var output = new StringWriter();
         Calc.Complete().Execute(output: output);
-        Assert.That(output.ToString(), Does.Contain("calc: 7/7 spec items covered"));
+        Assert.That(output.ToString(), Does.Contain("calc: 5/5 spec items covered"));
     }
 
     [Test]
     public void WrongRuleOutputIsReported()
     {
-        var runner = Calc.Base().WithDoor().WithPerf().WithAuthz().WithOthers().WithTest().Rule("BR-001", row =>
+        var runner = Calc.Base().WithDoor().WithPerf().WithAuthz().WithTest().Rule("BR-001", row =>
         {
             var n = row.Get<long>("n");
             return new { sign = n == 0 ? "positive" : Calc.Sign(n) };
@@ -149,7 +225,7 @@ public class RuntimeTests
     [Test]
     public void RuleRowExpectingAnError()
     {
-        var runner = Calc.Base().WithDoor().WithPerf().WithAuthz().WithOthers().WithTest()
+        var runner = Calc.Base().WithDoor().WithPerf().WithAuthz().WithTest()
             .Rule("BR-001", _ => new { sign = "positive" });
         var message = Failure(Run(runner), "calc::BR-001[4]");
         Assert.That(message, Does.Contain("expected ERR-001, but it returned"));
@@ -158,7 +234,7 @@ public class RuntimeTests
     [Test]
     public void ForbiddenTransitionAcceptedFails()
     {
-        var runner = Calc.Base().WithRule().WithPerf().WithAuthz().WithOthers().WithTest()
+        var runner = Calc.Base().WithRule().WithPerf().WithAuthz().WithTest()
             .StateMachine("door", new DoorMachine(allowSame: true));
         var message = Failure(Run(runner), "calc::door[closed]");
         Assert.That(message, Does.Contain("closed -> closed is forbidden but was accepted"));
@@ -167,92 +243,81 @@ public class RuntimeTests
     [Test]
     public void UndeclaredSideEffectFails()
     {
-        var runner = Calc.Bound().Test("FR-001", "add", ctx =>
+        var runner = Calc.Bound().Test("FR-001", "add", ctx => Calc.AddAs(ctx, directory =>
         {
-            ctx.Effects.Event("Added");
-            ctx.Effects.Event("Oops");
-            ctx.Effects.Verify();
-        });
-        Assert.That(Failure(Run(runner), "add"), Does.Contain("undeclared event `Oops`"));
-    }
-
-    private const string AutoNote = "(checked after the test, which did not call Verify() or AssertNone())";
-
-    [Test]
-    public void EventAndCallCountsAreChecked()
-    {
-        var runner = Calc.Bound().WithTest().Test("FR-002", "tick3", ctx =>
-        {
-            ctx.Effects.Event("Ticked");
-            ctx.Effects.Event("Ticked");
-            ctx.Effects.Event("Ticked");
-            ctx.Effects.Call("clock", "read");
-            ctx.Effects.Verify();
-        });
-        Assert.That(Failure(Run(runner), "tick3"), Is.EqualTo(
-            "side effects do not match FR-002:\n  - event `Ticked`: expected 2, emitted 3"));
-    }
-
-    [Test]
-    public void AnEventDeclaredByNameIsExpectedOnce()
-    {
-        var runner = Calc.Bound().Test("FR-001", "add", ctx =>
-        {
-            ctx.Effects.Event("Added");
-            ctx.Effects.Event("Added");
-            ctx.Effects.Verify();
-        });
-        Assert.That(Failure(Run(runner), "add"), Does.EndWith("event `Added`: expected 1, emitted 2"));
-    }
-
-    [Test]
-    public void TestWithoutVerifyPassesWhenEffectsMatch()
-    {
-        var runner = Calc.Bound().Test("FR-001", "add", ctx => ctx.Effects.Event("Added"));
-        var report = Run(runner);
-        Assert.That(report.Outcome("add"), Is.EqualTo(Outcome.Passed));
-        Assert.That(report.Outcome("tick"), Is.EqualTo(Outcome.Passed));
-    }
-
-    [Test]
-    public void TestWithoutVerifyFailsWhenEffectsDoNotMatch()
-    {
-        var runner = Calc.Bound().Test(["FR-003", "FR-001", "FR-002"], "add", ctx =>
-        {
-            ctx.Effects.Event("Oops");
-            ctx.Effects.Event("Added");
-            ctx.Effects.Event("Added");
-        });
+            Calc.Write(directory, "oops");
+            return Calc.Add(1, 2, directory, "user");
+        }));
         Assert.That(Failure(Run(runner), "add"), Is.EqualTo(
-            $"side effects do not match FR-001 {AutoNote}:\n"
-            + "  - event `Added`: expected 1, emitted 2\n"
-            + "  - undeclared event `Oops`"));
+            "side effects do not match FR-001:\n  - undeclared created file `oops`"));
     }
 
     [Test]
-    public void AssertNoneReplacesTheAutomaticCheck()
+    public void ASideEffectThatDoesNotHappenFails()
+    {
+        var runner = Calc.Bound().Test("FR-001", "add", ctx => Calc.AddAs(ctx, _ => 3));
+        Assert.That(Failure(Run(runner), "add"), Does.Contain("expected created file `added.log`, none"));
+    }
+
+    [Test]
+    public void ATestThatEndsWithAssertPassIsCheckedToo()
     {
         var runner = Calc.Bound().Test("FR-001", "add", ctx =>
         {
-            ctx.Effects.Event("Added");
-            ctx.Effects.Clear();
-            ctx.Effects.AssertNone();
+            Calc.AddAs(ctx, _ => 3);
+            throw new SuccessException("passed");
         });
-        Assert.That(Run(runner).Outcome("add"), Is.EqualTo(Outcome.Passed));
+        Assert.That(Failure(Run(runner), "add"), Does.Contain("expected created file `added.log`, none"));
     }
 
     [Test]
-    public void AFailingTestKeepsItsOwnFailure()
+    public void WithoutASessionSideEffectsAreUnproven()
     {
-        var runner = Calc.Bound().Test("FR-001", "add", _ => Calc.Check(false, "my own failure"));
+        var session = Environment.GetEnvironmentVariable("SDD_SESSION");
+        Environment.SetEnvironmentVariable("SDD_SESSION", null);
+        try
+        {
+            var report = Run(Calc.Complete());
+            Assert.That(report.TestsFailed, Is.False);
+            Assert.That(report.StrictFailed, Is.True);
+            Assert.That(report.Coverage[0].Status, Is.EqualTo("unproven"));
+            Assert.That(report.Coverage[0].Detail, Does.Contain("`sdd test`"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SDD_SESSION", session);
+        }
+    }
+
+    [Test]
+    public void AFailingTestKeepsItsOwnMessage()
+    {
+        var runner = Calc.Bound().Test("FR-001", "add", ctx =>
+        {
+            Calc.AddAs(ctx, _ => 3);
+            Calc.Check(false, "my own failure");
+        });
         Assert.That(Failure(Run(runner), "add"), Is.EqualTo("my own failure"));
     }
 
     [Test]
-    public void RequirementWithoutSideEffectsIsNotChecked()
+    public void AFunctionThatThrowsIsSeenToo()
     {
-        var runner = Calc.Bound().WithTest().Test("FR-003", "noisy", ctx => ctx.Effects.Event("Anything"));
-        Assert.That(Run(runner).Outcome("noisy"), Is.EqualTo(Outcome.Passed));
+        var runner = Calc.Bound().Test("FR-001", "add", ctx =>
+        {
+            try
+            {
+                Calc.AddAs(ctx, directory =>
+                {
+                    Calc.Write(directory, "half");
+                    throw new SpecError("TOO_BIG");
+                });
+            }
+            catch (SpecError)
+            {
+            }
+        });
+        Assert.That(Failure(Run(runner), "add"), Does.Contain("created file `half`"));
     }
 
     [Test]
@@ -297,18 +362,15 @@ public class RuntimeTests
     public void ErrorsAreMatchedByACodeProperty()
     {
         var runner = Calc.Bound().Test("FR-001", "add", ctx =>
-        {
-            ctx.Contract("add").ExpectError("ERR-001", new AddInput(1, 1), _ => throw new CalcException("TOO_BIG"));
-            ctx.Effects.AssertNone();
-        });
+            ctx.Contract("add").ExpectError("ERR-001", new AddInput(1, 1), _ => throw new CalcException("TOO_BIG")));
         Assert.That(Run(runner).Outcome("add"), Is.EqualTo(Outcome.Passed));
     }
 
     [Test]
     public void ForbiddenRoleThatGetsThroughFails()
     {
-        var runner = Calc.Base().WithRule().WithDoor().WithPerf().WithOthers().WithTest()
-            .Authorization("add", (_, effects) => Calc.Add(1, 2, effects, "user"));
+        var runner = Calc.Base().WithRule().WithDoor().WithPerf().WithTest()
+            .Authorization("add", (_, ctx) => Calc.Adds(ctx));
         Assert.That(Failure(Run(runner), "calc::add[as-guest]"), Does.Contain(
             "role `guest` may not call `add`, but the call succeeded (expected ERR-003 (FORBIDDEN))"));
     }
@@ -316,14 +378,24 @@ public class RuntimeTests
     [Test]
     public void RefusedCallWithSideEffectsFails()
     {
-        var runner = Calc.Base().WithRule().WithDoor().WithPerf().WithOthers().WithTest().Authorization("add", (role, effects) =>
-        {
-            effects.Event("Audit");
-            Calc.Add(1, 2, null, role);
-        });
+        var runner = Calc.Base().WithRule().WithDoor().WithPerf().WithTest().Authorization("add", (role, ctx) =>
+            Calc.AddAs(ctx, directory =>
+            {
+                Calc.Write(directory, "audit");
+                return Calc.Add(1, 2, directory, role);
+            }));
         var message = Failure(Run(runner), "calc::add[as-guest]");
         Assert.That(message, Does.Contain("refused call had side effects"));
-        Assert.That(message, Does.Contain("undeclared event `Audit`"));
+        Assert.That(message, Does.Contain("undeclared created file `audit`"));
+    }
+
+    [Test]
+    public void RefusedCallThatNobodySawFails()
+    {
+        var runner = Calc.Base().WithRule().WithDoor().WithPerf().WithTest()
+            .Authorization("add", (role, _) => Calc.Add(1, 2, null, role));
+        Assert.That(Failure(Run(runner), "calc::add[as-guest]"), Does.Contain(
+            "nobody saw what the refused call of `add` did"));
     }
 
     [Test]
@@ -380,7 +452,7 @@ public class RuntimeTests
     [Test]
     public void MissingBindingIsSkippedAndReported()
     {
-        var report = Run(Calc.Base().WithRule().WithPerf().WithAuthz().WithOthers().WithTest());
+        var report = Run(Calc.Base().WithRule().WithPerf().WithAuthz().WithTest());
         Assert.That(report.Outcome("calc::door[open]")?.Kind, Is.EqualTo(OutcomeKind.Skipped));
         var line = report.Coverage.Single(l => l.Item == "state machine `door`");
         Assert.That(line.Status, Is.EqualTo("skipped"));
@@ -392,115 +464,4 @@ public class RuntimeTests
 public class CalcException(string code) : Exception($"calc failed: {code}")
 {
     public string Code { get; } = code;
-}
-
-public class EffectsTests
-{
-    private static Ir.SideEffects Expected()
-    {
-        var expected = new Ir.SideEffects
-        {
-            Events = [new Ir.EventEffect("OrderPlaced")],
-            ExternalCalls = [new Ir.ExternalCall("inventory", "reserve", null)],
-            CacheInvalidated = ["cart:{customer_id}"],
-        };
-        expected.Db["orders"] = 1;
-        expected.Db["carts"] = "emptied";
-        return expected;
-    }
-
-    [Test]
-    public void MatchingEffectsHaveNoProblems()
-    {
-        var effects = new Effects();
-        effects.Db("orders", 1);
-        effects.Db("carts", "emptied");
-        effects.Event("OrderPlaced");
-        effects.Call("inventory", "reserve");
-        effects.Call("inventory", "reserve");
-        effects.CacheInvalidated("cart:42");
-        Assert.That(Effects.Compare(Expected(), effects.Recorded), Is.Empty);
-    }
-
-    [Test]
-    public void MissingWrongAndUndeclaredEffectsAreReported()
-    {
-        var effects = new Effects();
-        effects.Db("orders", 2);
-        effects.Db("audit", 1);
-        effects.Call("mailer", "send");
-        effects.CacheInvalidated("cart:1");
-        effects.CacheInvalidated("session:1");
-        var problems = Effects.Compare(Expected(), effects.Recorded);
-        foreach (var wanted in new[]
-                 {
-                     "`orders`: expected +1 rows, recorded +2",
-                     "expected a change to `carts` (emptied), none recorded",
-                     "undeclared change to `audit`: 1",
-                     "expected event `OrderPlaced`, not emitted",
-                     "expected external call `inventory.reserve`, not made",
-                     "undeclared external call `mailer.send`",
-                     "undeclared cache invalidation `session:1`",
-                 })
-        {
-            Assert.That(problems, Does.Contain(wanted));
-        }
-    }
-
-    [Test]
-    public void CountMismatchesAreReported()
-    {
-        var expected = new Ir.SideEffects
-        {
-            Events = [new Ir.EventEffect("Shipped", 2), new Ir.EventEffect("Seen", null)],
-            ExternalCalls = [new Ir.ExternalCall("mailer", "send", 1), new Ir.ExternalCall("audit", "log", 3)],
-        };
-        var effects = new Effects();
-        foreach (var _ in Enumerable.Range(0, 3))
-        {
-            effects.Event("Shipped");
-            effects.Event("Seen");
-        }
-        effects.Call("mailer", "send");
-        effects.Call("mailer", "send");
-        Assert.That(Effects.Compare(expected, effects.Recorded), Is.EqualTo(new[]
-        {
-            "event `Shipped`: expected 2, emitted 3",
-            "expected external call `audit.log`, not made",
-            "external call `mailer.send`: expected 1, made 2",
-        }));
-    }
-
-    [Test]
-    public void VerifyAndAssertNoneMarkTheRecorderVerified()
-    {
-        var effects = new Effects();
-        Assert.That(effects.Verified, Is.False);
-        effects.Event("Seen");
-        Assert.Throws<SddFailure>(effects.AssertNone);
-        Assert.That(effects.Verified, Is.True);
-        effects.Clear();
-        Assert.That(effects.Verified, Is.True);
-        var other = new Effects();
-        Assert.Throws<SddFailure>(() => other.Verify());
-        Assert.That(other.Verified, Is.True);
-    }
-
-    [Test]
-    public void ClearAndAssertNone()
-    {
-        var effects = new Effects();
-        effects.Event("Seen");
-        Assert.That(effects.IsEmpty, Is.False);
-        Assert.Throws<SddFailure>(effects.AssertNone);
-        effects.Clear();
-        Assert.DoesNotThrow(effects.AssertNone);
-    }
-
-    [Test]
-    public void VerifyNeedsASpec()
-    {
-        var error = Assert.Throws<SddFailure>(() => new Effects().Verify());
-        Assert.That(error!.Message, Does.Contain("Verify() needs a requirement"));
-    }
 }

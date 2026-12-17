@@ -1,0 +1,9 @@
+#!/bin/sh
+# `dotnet test` starts the tests with this program (Sdd.targets), so that sdd sees their process
+# from its start: `dotnet test` alone does what `sdd test` does. SDD_DOTNET is the real dotnet.
+dotnet="${SDD_DOTNET:-dotnet}"
+sdd="${SDD_BIN:-sdd}"
+if [ -n "$SDD_SESSION$SDD_UNSEEN" ] || ! command -v "$sdd" >/dev/null 2>&1; then
+  exec "$dotnet" "$@"
+fi
+exec "$sdd" test -- "$dotnet" "$@"

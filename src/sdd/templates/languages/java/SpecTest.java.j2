@@ -2,13 +2,16 @@ package {{ package }};
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Map;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.TestFactory;
+import org.junit.jupiter.api.io.TempDir;
 
-import sdd.Effects;
 import sdd.Runner;
 import sdd.TestContext;
 
@@ -18,34 +21,32 @@ import {{ package }}.greeting.Greeter.Greeting;
 
 /**
  * Spec tests: generated from spec/ by sdd, plus the requirement tests below.
- * {@code mvn test} runs them. Rules for writing them: {@code sdd guide}.
+ * {@code mvn test} runs them: sdd sees what the code does outside the program, and compares that
+ * with the {@code side_effects} of the requirement. Rules for writing them: {@code sdd guide}.
  */
 class SpecTest {
-    /** Test double that reports to the sdd effects recorder. */
-    record FakeEvents(Effects effects) implements Greeter.Events {
-        @Override
-        public void publish(String name) {
-            effects.event(name);
-        }
+    @TempDir
+    Path temporary;
+
+    /** Where the code of one test writes. */
+    Path newDirectory() throws IOException {
+        return Files.createTempDirectory(temporary, "greeting");
     }
 
-    static void greetAPersonByName(TestContext ctx) {
-        var events = new FakeEvents(ctx.effects());
-        var request = new GreetRequest("Ada");
+    void greetAPersonByName(TestContext ctx) throws IOException {
+        Path directory = newDirectory();
 
-        Greeting greeting = ctx.contract("greet").call(request, r -> Greeter.greet(r, events));
+        Greeting greeting = ctx.contract("greet").directory(directory)
+                .call(new GreetRequest("Ada"), request -> Greeter.greet(request, directory));
 
         assertEquals("Hello, Ada!", greeting.message());
-        ctx.effects().verify();
     }
 
-    static void aBlankNameIsRejected(TestContext ctx) {
-        var events = new FakeEvents(ctx.effects());
-        var request = new GreetRequest("   ");
+    void aBlankNameIsRejected(TestContext ctx) throws IOException {
+        Path directory = newDirectory();
 
-        ctx.contract("greet").expectError("ERR-001", request, r -> Greeter.greet(r, events));
-
-        ctx.effects().verify();
+        ctx.contract("greet").directory(directory)
+                .expectError("ERR-001", new GreetRequest("   "), request -> Greeter.greet(request, directory));
     }
 
     @TestFactory
@@ -56,11 +57,11 @@ class SpecTest {
                 // Bindings: how the tests generated from the spec call the code.
                 .rule("BR-001", row -> {
                     var request = new GreetRequest(row.getString("name"));
-                    return Map.of("message", Greeter.greet(request, null).message());
+                    return Map.of("message", Greeter.greet(request, newDirectory()).message());
                 })
                 // Requirement tests.
-                .test("FR-001", "greetAPersonByName", SpecTest::greetAPersonByName)
-                .test("FR-002", "aBlankNameIsRejected", SpecTest::aBlankNameIsRejected)
+                .test("FR-001", "greetAPersonByName", this::greetAPersonByName)
+                .test("FR-002", "aBlankNameIsRejected", this::aBlankNameIsRejected)
                 .tests();
     }
 }

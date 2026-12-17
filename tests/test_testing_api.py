@@ -1,12 +1,13 @@
-"""Unit tests for sdd.testing: the effects recorder and the contract guard."""
+"""Unit tests for the comparison of side effects, and for the contract guard."""
 
 from __future__ import annotations
 
 import pytest
 
 from sdd import Spec
+from sdd.effects import Effects, TableChange, Use, compare, judge
 from sdd.model import SideEffects
-from sdd.testing import ContractGuard, Effects, compare_side_effects, to_jsonable
+from sdd.testing import ContractGuard, to_jsonable
 
 
 def effects_spec(side_effects: dict) -> SideEffects:
@@ -22,29 +23,31 @@ def test_matching_effects_have_no_problems():
             "cache_invalidated": ["cart:{customer_id}"],
         }
     )
-    recorded = Effects()
-    recorded.db("orders", +1)
-    recorded.db("carts", "emptied")
-    recorded.event("OrderPlaced")
-    recorded.call("inventory", "reserve")
-    recorded.call("inventory", "reserve")
-    recorded.cache_invalidated("cart:42")
-    assert compare_side_effects(expected, recorded) == []
+    seen = Effects(
+        db=[TableChange("orders", +1), TableChange("carts", -2)],
+        events=["OrderPlaced"],
+        calls=[("inventory", "reserve"), ("inventory", "reserve")],
+        cache_invalidations=["cart:42"],
+    )
+    assert compare(expected, seen) == []
 
 
 def test_missing_wrong_and_undeclared_effects_are_reported():
     expected = effects_spec({"db": {"orders": 1}, "events": ["OrderPlaced"]})
-    recorded = Effects()
-    recorded.db("orders", 2)
-    recorded.db("audit", 1)
-    recorded.call("mailer", "send")
-    recorded.cache_invalidated("cart:1")
-    problems = compare_side_effects(expected, recorded)
-    assert "`orders`: expected +1 rows, recorded +2" in problems
-    assert "undeclared change to `audit`: 1" in problems
-    assert "expected event `OrderPlaced`, not emitted" in problems
-    assert "undeclared external call `mailer.send`" in problems
-    assert "undeclared cache invalidation `cart:1`" in problems
+    seen = Effects(
+        db=[TableChange("orders", 2), TableChange("audit", 1)],
+        calls=[("mailer", "send")],
+        cache_invalidations=["cart:1"],
+        unexplained=["a connection to 10.0.0.1:80", "a connection to 10.0.0.1:80"],
+    )
+    assert compare(expected, seen) == [
+        "`orders`: expected +1 rows, seen +2 rows",
+        "undeclared change to `audit`: +1 rows",
+        "expected event `OrderPlaced`, not emitted",
+        "undeclared external call `mailer.send`",
+        "undeclared cache invalidation `cart:1`",
+        "unexplained: a connection to 10.0.0.1:80",
+    ]
 
 
 def test_counts_are_exact_unless_any():
@@ -62,12 +65,11 @@ def test_counts_are_exact_unless_any():
             ],
         }
     )
-    recorded = Effects()
-    for name in ["Placed", "Placed", "LinePriced", "Seen", "Seen", "Seen"]:
-        recorded.event(name)
-    for call in [("mailer", "send"), ("inventory", "reserve"), ("audit", "log")]:
-        recorded.call(*call)
-    assert compare_side_effects(expected, recorded) == [
+    seen = Effects(
+        events=["Placed", "Placed", "LinePriced", "Seen", "Seen", "Seen"],
+        calls=[("mailer", "send"), ("inventory", "reserve"), ("audit", "log")],
+    )
+    assert compare(expected, seen) == [
         "event `Placed`: expected 1, emitted 2",
         "event `LinePriced`: expected 2, emitted 1",
         "external call `inventory.reserve`: expected 3, made 1",
@@ -92,14 +94,27 @@ def test_invalid_counts_are_rejected(side_effects, message):
 
 
 def test_empty_side_effects_mean_none_allowed():
-    recorded = Effects()
-    recorded.event("Anything")
-    assert compare_side_effects(SideEffects(), recorded) == ["undeclared event `Anything`"]
+    assert compare(SideEffects(), Effects(events=["Any"])) == ["undeclared event `Any`"]
 
 
-def test_verify_without_requirement_explains_what_to_do():
-    with pytest.raises(AssertionError, match="mark the test"):
-        Effects().verify()
+def test_each_use_is_judged_by_how_it_ended():
+    expected = effects_spec({"events": ["Placed"]})
+    placed, nothing = Effects(events=["Placed"]), Effects()
+
+    def verdict(*uses: tuple[bool, Effects]) -> tuple[list[str], bool]:
+        found = judge(expected, [Use("shop:place", failed, did) for failed, did in uses])
+        return found.problems, found.proven
+
+    assert verdict((False, placed)) == ([], True)
+    assert verdict((False, placed), (False, placed)) == ([], True)
+    assert verdict((False, placed), (True, nothing)) == ([], True)
+    assert verdict((True, nothing)) == ([], False)
+    assert verdict() == ([], False)
+    assert verdict((False, nothing)) == (["expected event `Placed`, not emitted"], False)
+    assert verdict((False, placed), (True, placed)) == (
+        ["a use that failed: undeclared event `Placed`"],
+        False,
+    )
 
 
 @pytest.fixture

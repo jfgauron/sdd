@@ -2,12 +2,12 @@
 // (spec: spec/greeting.spec.yaml). Replace it.
 package greeting
 
-import "strings"
-
-// Events publishes domain events.
-type Events interface {
-	Publish(name string)
-}
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
 
 // GreetRequest is the input of Greet.
 type GreetRequest struct {
@@ -33,14 +33,22 @@ func (e *Error) Code() string { return e.code }
 // ErrEmptyName is returned when the name is empty or only whitespace.
 var ErrEmptyName = &Error{code: "EMPTY_NAME", message: "the name is empty"}
 
-// Greet returns a greeting for request.Name. events may be nil.
-func Greet(request GreetRequest, events Events) (Greeting, error) {
+// Greet greets someone, and adds the name to greetings.log in directory.
+func Greet(request GreetRequest, directory string) (Greeting, error) {
 	name := strings.TrimSpace(request.Name)
 	if name == "" {
 		return Greeting{}, ErrEmptyName
 	}
-	if events != nil {
-		events.Publish("Greeted")
+	log, err := os.OpenFile(filepath.Join(directory, "greetings.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return Greeting{}, err
+	}
+	if _, err = fmt.Fprintln(log, name); err != nil {
+		log.Close()
+		return Greeting{}, err
+	}
+	if err = log.Close(); err != nil {
+		return Greeting{}, err
 	}
 	return Greeting{Message: "Hello, " + name + "!"}, nil
 }

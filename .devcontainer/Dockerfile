@@ -12,7 +12,10 @@ ENV JAVA_HOME=/opt/java \
     BUNDLE_SILENCE_ROOT_WARNING=1 \
     PATH=/usr/local/node/bin:/opt/java/bin:/opt/maven/bin:/usr/share/dotnet:/usr/local/go/bin:/usr/local/cargo/bin:/usr/local/bundle/bin:/usr/local/ruby/bin:$PATH
 
-RUN rm -f /etc/apt/sources.list.d/yarn.list
+RUN rm -f /etc/apt/sources.list.d/yarn.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends strace postgresql redis-server \
+    && rm -rf /var/lib/apt/lists/*
 COPY src/sdd/templates/languages/javascript/install-toolchain.sh /tmp/sdd-install/javascript.sh
 RUN bash /tmp/sdd-install/javascript.sh && rm /tmp/sdd-install/javascript.sh
 COPY src/sdd/templates/languages/java/install-toolchain.sh /tmp/sdd-install/java.sh

@@ -12,13 +12,19 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
+from .contracts import input_schema, mode, outcome_names
 from .index import SpecIndex
 from .loader import SpecError, discover, load_spec
 from .model import Spec
 
-IR_VERSION = 2
+IR_VERSION = 4
 # 2: side_effects.events are objects {name, count}; event and external call counts are
 #    a number, or null for "at least once" (the spec's "any").
+# 3: every contract has one common form, whatever its kind: {description, kind, mode, target,
+#    input, output, raises, outcomes, roles}. mode says how a test uses it (contracts.mode);
+#    outcomes are the names that coverage needs; roles says if authz applies to it.
+# 4: no more `observe`: `sdd test` sees side effects and compares them (session.py). A runtime
+#    only needs to know if a requirement has `side_effects`.
 
 
 def export_ir(paths: Iterable[Path]) -> dict[str, Any]:
@@ -37,9 +43,26 @@ def _ir_count(count: int | str) -> int | None:
     return None if count == "any" else int(count)
 
 
+def _ir_contract(contract: Any) -> dict[str, Any]:
+    return {
+        "description": contract.description,
+        "kind": contract.kind,
+        "mode": mode(contract),
+        "target": getattr(contract, "target", None),
+        "input": input_schema(contract),
+        "output": getattr(contract, "output", None),
+        "raises": list(contract.raises),
+        "outcomes": outcome_names(contract),
+    }
+
+
 def _ir_spec(spec: Spec) -> dict[str, Any]:
     """The spec as JSON, with side effects in one canonical form."""
     data = spec.model_dump(mode="json")
+    data["contracts"] = {
+        name: {**_ir_contract(c), "roles": name in spec.role_contracts()}
+        for name, c in spec.contracts.items()
+    }
     for rid, requirement in spec.requirements.items():
         effects = requirement.side_effects
         if effects is None:
@@ -50,6 +73,7 @@ def _ir_spec(spec: Spec) -> dict[str, Any]:
         ]
         for call in out["external_calls"]:
             call["count"] = _ir_count(call["count"])
+        out["files"] = effects.files.globs()
     return data
 
 

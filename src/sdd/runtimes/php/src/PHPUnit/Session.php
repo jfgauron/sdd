@@ -22,6 +22,34 @@ final class Session
     /** @var array<class-string, array<string, list<array{string, string, string}>>> */
     public static array $covers = [];
 
+    /** What this process knows, for the process that makes the report (see ParaTest). */
+    public static function export(): string
+    {
+        $shown = array_map(static fn (Plan $plan) => $plan->shown(), self::$plans);
+        return serialize([self::$errors, self::$outcomes, self::$covers, $shown]);
+    }
+
+    public static function import(string $exported): void
+    {
+        [$errors, $outcomes, $covers, $shown] = unserialize($exported, ['allowed_classes' => [Outcome::class]]);
+        self::$errors += $errors;
+        foreach ($outcomes as $class => $found) {
+            self::$outcomes[$class] = $found + (self::$outcomes[$class] ?? []);
+        }
+        foreach ($covers as $class => $found) {
+            self::$covers[$class] = $found + (self::$covers[$class] ?? []);
+        }
+        foreach ($shown as $class => $found) {
+            (self::$plans[$class] ?? null)?->addShown($found);
+        }
+    }
+
+    /** The name of a requirement test in the outcomes. */
+    public static function testName(string $method, int|string|null $dataSet): string
+    {
+        return $dataSet === null ? $method : "{$method} with data set \"{$dataSet}\"";
+    }
+
     public static function record(string $class, string $method, int|string|null $dataSet, Outcome $outcome): void
     {
         $plan = self::$plans[$class] ?? null;
@@ -31,7 +59,7 @@ final class Session
         if ($method === 'testSpec' && $dataSet !== null) {
             $name = (string) $dataSet;
         } elseif (isset($plan->methods[$method])) {
-            $name = $dataSet === null ? $method : "{$method} with data set \"{$dataSet}\"";
+            $name = self::testName($method, $dataSet);
             self::$covers[$class][$name] = $plan->methods[$method]['keys'];
         } else {
             return;

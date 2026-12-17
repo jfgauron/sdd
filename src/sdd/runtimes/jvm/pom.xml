@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  JVM runtime for sdd specs (Java and Kotlin): generated JUnit tests, effects recorder,
+  JVM runtime for sdd specs (Java and Kotlin): generated JUnit tests, side effects,
   contract guard, coverage. Projects compile these sources as an extra test source root
   (see the pom.xml of a project made by sdd init), so this pom only
-  serves the runtime's own tests: `mvn test` (needs the sdd CLI on PATH, or SDD_BIN).
+  serves the runtime's own tests: `mvn test`, run by `sdd test`.
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
@@ -12,7 +12,7 @@
 
   <groupId>dev.sdd</groupId>
   <artifactId>sdd-jvm</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <packaging>jar</packaging>
 
   <licenses>

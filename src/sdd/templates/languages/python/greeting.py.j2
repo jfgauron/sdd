@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
-
-
-class Events(Protocol):
-    def publish(self, name: str) -> None: ...
+from pathlib import Path
 
 
 class GreetingError(Exception):
@@ -17,9 +13,11 @@ class GreetingError(Exception):
         self.code = code
 
 
-def greet(name: str, events: Events | None = None) -> dict[str, str]:
-    if not name.strip():
+def greet(name: str, directory: Path) -> dict[str, str]:
+    """Greet someone, and add the name to greetings.log in `directory`."""
+    name = name.strip()
+    if not name:
         raise GreetingError("EMPTY_NAME", "the name is empty")
-    if events is not None:
-        events.publish("Greeted")
-    return {"message": f"Hello, {name.strip()}!"}
+    with open(directory / "greetings.log", "a", encoding="utf-8") as log:
+        log.write(f"{name}\n")
+    return {"message": f"Hello, {name}!"}

@@ -19,7 +19,7 @@
 //!         .rule("BR-001", |row| approve(row.get("total_cents")).map(|s| sdd::json!({ "status": s })))
 //!         .state_machine("order", OrderLifecycle)
 //!         .performance("place_order", || { let svc = setup(); move || { svc.place_order(..); } })
-//!         .authorization("place_order", |role, effects| place_as(role, effects))
+//!         .authorization("place_order", |role, ctx| place_as(role, ctx))
 //!         .test("FR-001", "place_order_for_in_stock_items", place_order_for_in_stock_items)
 //!         .run()
 //! }
@@ -29,28 +29,58 @@
 //! holding the error's `code` (e.g. `"CART_EMPTY"`), or implement [`ErrorCode`].
 
 mod contract;
-mod effects;
+mod gate;
+mod interface;
 pub mod ir;
+mod observe;
+mod pool;
 mod runner;
+mod session;
 
 use std::fmt;
 
-pub use contract::{validate, ContractGuard};
-pub use effects::{compare, DbChange, Effects, Recorded};
+pub use contract::ContractGuard;
+pub use interface::{Answer, Delivery, Interface};
 pub use libtest_mimic::Arguments;
-pub use runner::{CoverageLine, Outcome, Report, Row, Runner, TestContext};
+pub use runner::{context, CoverageLine, Outcome, Report, Row, Runner, TestContext};
 pub use serde_json::{json, Value};
+pub use session::{Received, Service};
 
 /// What registered tests return; `?` works with [`Failure`] and other errors.
 pub type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-/// A spec violation found by a guard or the effects recorder.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Failure(pub String);
+/// A spec violation found by a guard, or an error of the catalog that a guard passes on.
+#[derive(Clone, PartialEq)]
+pub struct Failure {
+    message: String,
+    code: String, // empty for a violation
+}
+
+impl Failure {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Failure {
+            message: message.into(),
+            code: String::new(),
+        }
+    }
+}
 
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
+    }
+}
+
+/// The message as it is, for `unwrap`.
+impl fmt::Debug for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl ErrorCode for Failure {
+    fn error_code(&self) -> &str {
+        &self.code
     }
 }
 

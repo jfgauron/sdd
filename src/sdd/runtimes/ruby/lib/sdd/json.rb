@@ -34,6 +34,13 @@ module Sdd
       end
     end
 
+    # A request to sdd.
+    def line(value)
+      JSON.generate(jsonable(value))
+    rescue JSON::GeneratorError, EncodingError => e
+      raise Failure, "cannot send the input to sdd: #{e.message}"
+    end
+
     # A value as compact JSON (how values are shown in failure messages).
     def show(value)
       JSON.generate(jsonable(value))

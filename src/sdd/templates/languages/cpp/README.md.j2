@@ -14,8 +14,8 @@ libraries, CMake downloads them.
 Open the folder in VS Code and choose **Reopen in Container**. Then:
 
 ```bash
-{{ test_command }}   # check the code against the specs (every spec item needs a passing test)
-sdd new <feature-name> -d spec        # start a new feature spec
+sdd test                              # check the code against the specs (every spec item needs a passing test)
+sdd new <feature-name> --kind <kind> -d spec  # start a new feature spec
 sdd validate spec                     # check the specs
 sdd context spec/<file> FR-001        # the part of a spec needed for one task
 sdd render spec -o docs/spec          # human-readable docs

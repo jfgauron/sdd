@@ -58,7 +58,7 @@ Placing an order with an empty cart is rejected before anything is written.
 
 **Side effects**
 
-None. This requirement must not write to storage, emit events, call external services or change caches.
+None. This requirement must not write to storage, emit events, call external services, change files or change caches.
 
 **Errors:** [ERR-001](#err-001)
 
@@ -106,7 +106,7 @@ customer returns the original order instead of creating a new one.
 
 **Side effects**
 
-None. This requirement must not write to storage, emit events, call external services or change caches.
+None. This requirement must not write to storage, emit events, call external services, change files or change caches.
 
 <a id="fr-005"></a>
 ### FR-005: Cancel an order before payment

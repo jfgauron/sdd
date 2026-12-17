@@ -20,7 +20,6 @@ language.toml keys:
     runtime      folder under runtimes/ (optional)
     vendor_dir   where the copy of sdd goes (default vendor/sdd; Go and PHP give
                  `vendor/` its own meaning)
-    image        devcontainer image, when no toolchain needs installing
     [toolchain]  command (an executable proving the toolchain is installed),
                  env (image environment), path (prepended to PATH)
     [devcontainer]  post_create (run after sdd is installed), extensions, settings
@@ -67,7 +66,6 @@ class Language:
     setup_command: str | None = None
     command_env: dict[str, str] = field(default_factory=dict)
     vendor_dir: str = "vendor/sdd"
-    image: str | None = None
     toolchain_command: str | None = None
     toolchain_env: dict[str, str] = field(default_factory=dict)
     toolchain_path: tuple[str, ...] = ()
@@ -98,16 +96,12 @@ class Language:
         return 0
 
     def dockerfile(self) -> str:
-        """The project's .devcontainer/Dockerfile (for languages with an installer)."""
+        """The project's .devcontainer/Dockerfile."""
         return render_dockerfile([self], copy_from="")
 
     def devcontainer(self, name: str) -> str:
         install = f"pip install ./{self.vendor_dir} && sdd schema -o {SCHEMA_PATH}"
-        config: dict[str, Any] = {"name": name}
-        if self.installer is None:
-            config["image"] = self.image or BASE_IMAGE
-        else:
-            config["build"] = {"dockerfile": "Dockerfile"}
+        config: dict[str, Any] = {"name": name, "build": {"dockerfile": "Dockerfile"}}
         config["postCreateCommand"] = (
             f"{install} && {self.post_create}" if self.post_create else install
         )
@@ -124,7 +118,9 @@ class Language:
         return json.dumps(config, indent=2) + "\n"
 
 
-def render_dockerfile(languages: list[Language], copy_from: str) -> str:
+def render_dockerfile(
+    languages: list[Language], copy_from: str, packages: tuple[str, ...] = ()
+) -> str:
     """A Dockerfile: the Python image plus the toolchains of `languages`.
 
     `copy_from` is the folder holding each language's installer, relative to the build
@@ -145,10 +141,14 @@ def render_dockerfile(languages: list[Language], copy_from: str) -> str:
     if env:
         lines.append("ENV " + " \\\n    ".join(f"{k}={v}" for k, v in env.items()))
         lines.append("")
-    if any(lang.installer for lang in languages):
-        # The base image lists a Yarn apt source whose signing key has expired, which
-        # breaks `apt-get update` for every installer.
-        lines.append("RUN rm -f /etc/apt/sources.list.d/yarn.list")
+    # The base image lists a Yarn apt source whose signing key has expired, which breaks
+    # `apt-get update`. `sdd test` sees side effects with strace.
+    lines.append("RUN rm -f /etc/apt/sources.list.d/yarn.list \\")
+    lines.append("    && apt-get update \\")
+    lines.append(
+        f"    && apt-get install -y --no-install-recommends {' '.join(['strace', *packages])} \\"
+    )
+    lines.append("    && rm -rf /var/lib/apt/lists/*")
     installed: set[bytes] = set()
     for lang in languages:
         if lang.installer is None or lang.installer.read_bytes() in installed:
@@ -183,7 +183,6 @@ def _load(folder: Path) -> Language:
         setup_command=commands.get("setup", devcontainer.get("post_create")),
         command_env=dict(commands.get("env", {})),
         vendor_dir=data.get("vendor_dir", "vendor/sdd"),
-        image=data.get("image"),
         toolchain_command=toolchain.get("command"),
         toolchain_env=dict(toolchain.get("env", {})),
         toolchain_path=tuple(toolchain.get("path", [])),
@@ -235,7 +234,11 @@ def dev_dockerfile() -> str:
 
     Regenerate with `python -m sdd.languages > .devcontainer/Dockerfile`.
     """
-    return render_dockerfile(list(languages().values()), copy_from="src/sdd/templates/languages/")
+    return render_dockerfile(
+        list(languages().values()),
+        copy_from="src/sdd/templates/languages/",
+        packages=("postgresql", "redis-server"),  # for the tests of `sdd test`
+    )
 
 
 if __name__ == "__main__":

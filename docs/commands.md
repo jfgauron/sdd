@@ -3,12 +3,14 @@
 | Command | Action |
 |---|---|
 | `sdd init <dir> [--language <name>]` | Make a project. The default language is Python. |
-| `sdd new <feature> -d spec` | Make a spec skeleton that is valid. |
+| `sdd new <feature> --kind <kind> -d spec` | Make a spec skeleton that is valid. `kind` tells who uses the feature. Refer to [Spec format](spec-format.md#contracts). |
 | `sdd validate <specs>` | Validate specs. |
 | `sdd render <specs> -o docs` | Write Markdown. Add `--check` to fail when the docs are not current. |
 | `sdd context <spec> <ID>...` | Show only the parts of a spec that one task needs. |
+| `sdd test [-- <command>]` | Run the tests of the project, and look at their side effects. Refer to [Testing](testing.md#side-effects). Use it in the devcontainer. |
 | `sdd guide` | Show the authoring rules and an example. |
 | `sdd export <specs>` | Show the validated specs as JSON. The runtimes read it. |
+| `sdd exchange <specs>` | Use an interface and examine the result. Input and output are JSON. The runtimes use it. |
 | `sdd schema -o <file>` | Write the JSON Schema of the spec format. |
 | `sdd vendor <dir>` | Replace the copy of sdd in a project with this version. |
 

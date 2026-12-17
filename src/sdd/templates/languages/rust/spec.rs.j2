@@ -1,44 +1,37 @@
 //! Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-//! `cargo test` runs them. Rules for writing them: `sdd guide`.
+//! `cargo test` runs them: sdd sees what the code does outside the program, and compares that
+//! with the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
 
 use std::process::ExitCode;
 
-use sdd::{json, Effects, Runner, TestContext, TestResult};
+use sdd::{json, Runner, TestContext, TestResult};
 
-use {{ package }}::greeting::{greet, Events, GreetRequest};
-
-/// Test double that reports to the sdd effects recorder.
-struct FakeEvents(Effects);
-
-impl Events for FakeEvents {
-    fn publish(&self, name: &str) {
-        self.0.event(name);
-    }
-}
+use {{ package }}::greeting::{greet, GreetRequest};
 
 fn greet_a_person_by_name(ctx: &TestContext) -> TestResult {
-    let events = FakeEvents(ctx.effects());
+    let directory = tempfile::tempdir()?;
     let request = GreetRequest { name: "Ada".into() };
 
     let greeting = ctx
         .contract("greet")
-        .call(&request, |r| greet(r, Some(&events)).map_err(|e| e.code()))?;
+        .directory(&directory)
+        .call(&request, |r| {
+            greet(r, directory.path()).map_err(|e| e.code())
+        })?;
 
     assert_eq!(greeting.message, "Hello, Ada!");
-    ctx.effects().verify()?;
     Ok(())
 }
 
 fn a_blank_name_is_rejected(ctx: &TestContext) -> TestResult {
-    let events = FakeEvents(ctx.effects());
+    let directory = tempfile::tempdir()?;
     let request = GreetRequest { name: "   ".into() };
 
     ctx.contract("greet")
+        .directory(&directory)
         .expect_error("ERR-001", &request, |r| {
-            greet(r, Some(&events)).map_err(|e| e.code())
+            greet(r, directory.path()).map_err(|e| e.code())
         })?;
-
-    ctx.effects().verify()?;
     Ok(())
 }
 
@@ -48,10 +41,11 @@ fn main() -> ExitCode {
         .strict(true)
         // Bindings: how the tests generated from the spec call the code.
         .rule("BR-001", |row| {
+            let directory = tempfile::tempdir().expect("a new directory");
             let request = GreetRequest {
                 name: row.get("name"),
             };
-            greet(&request, None)
+            greet(&request, directory.path())
                 .map(|g| json!({ "message": g.message }))
                 .map_err(|e| e.code())
         })

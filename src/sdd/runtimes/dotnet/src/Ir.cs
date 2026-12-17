@@ -7,7 +7,7 @@ namespace Sdd.Ir;
 
 public static class IrDocument
 {
-    public const int Version = 2;
+    public const int Version = 4;
 
     /// <summary>Parse the output of `sdd export`.</summary>
     public static (int Version, List<SpecEntry> Specs) Parse(string json)
@@ -66,6 +66,9 @@ public sealed class Spec
     public Security Security { get; init; } = new();
     public OrderedDictionary<string, Budget> Performance { get; init; } = new();
 
+    /// <summary>The contracts that the authorization matrix applies to.</summary>
+    public IEnumerable<string> RoleContracts => Contracts.Where(c => c.Value.Roles).Select(c => c.Key);
+
     public static Spec From(JsonObject o) => new()
     {
         Feature = IrDocument.Str(o["feature"]),
@@ -87,48 +90,34 @@ public sealed class Spec
         Errors.TryGetValue(errorId, out var error) && (error.Code == code || errorId == code);
 }
 
-public sealed record Requirement(string Title, SideEffects? SideEffects)
+/// <param name="Title">What the requirement is about.</param>
+/// <param name="Contract">The contract that it is about, if any.</param>
+/// <param name="DeclaresSideEffects">False when it says nothing about them. sdd compares them.</param>
+public sealed record Requirement(string Title, string? Contract, bool DeclaresSideEffects)
 {
     public static Requirement From(JsonObject o) => new(
         IrDocument.Str(o["title"]),
-        o["side_effects"] is JsonObject s ? SideEffects.From(s) : null);
+        o["contract"]?.GetValue<string>(),
+        o["side_effects"] is not null);
 }
 
-public sealed class SideEffects
-{
-    public OrderedDictionary<string, JsonNode?> Db { get; init; } = new();
-    public List<EventEffect> Events { get; init; } = [];
-    public List<ExternalCall> ExternalCalls { get; init; } = [];
-    public List<string> CacheSet { get; init; } = [];
-    public List<string> CacheInvalidated { get; init; } = [];
-
-    public static SideEffects From(JsonObject o) => new()
-    {
-        Db = IrDocument.Map(o["db"], n => n?.DeepClone()),
-        Events = IrDocument.Array(o["events"])
-            .Select(e => new EventEffect(IrDocument.Str(e!["name"]), Count(e!["count"])))
-            .ToList(),
-        ExternalCalls = IrDocument.Array(o["external_calls"])
-            .Select(c => new ExternalCall(
-                IrDocument.Str(c!["service"]), IrDocument.Str(c!["operation"]), Count(c!["count"])))
-            .ToList(),
-        CacheSet = IrDocument.Strings(o["cache_set"]),
-        CacheInvalidated = IrDocument.Strings(o["cache_invalidated"]),
-    };
-
-    /// <summary>A declared count: a positive integer, or null for "at least once" (`any`).</summary>
-    private static long? Count(JsonNode? node) => node?.GetValue<long>();
-}
-
-/// <summary>An expected event; <paramref name="Count"/> null means at least once (`any`).</summary>
-public sealed record EventEffect(string Name, long? Count = 1);
-
-/// <summary>An expected external call; <paramref name="Count"/> null means at least once (`any`).</summary>
-public sealed record ExternalCall(string Service, string Operation, long? Count = 1);
-
-public sealed record Contract(JsonNode Input, JsonNode? Output, List<string> Raises)
+/// <summary>What a runtime needs of a contract, whatever its kind.</summary>
+/// <param name="Kind">cli, http, graphql, grpc, event, file or function.</param>
+/// <param name="Mode">How a test uses it: call (a function), exchange or deliver (an interface).</param>
+/// <param name="Outcomes">The results of an interface that tests must see.</param>
+/// <param name="Roles">If the authorization matrix applies to it.</param>
+/// <param name="Input">The JSON Schema of the input.</param>
+/// <param name="Output">The JSON Schema of the output of a function.</param>
+/// <param name="Raises">The IDs of the errors it can give.</param>
+public sealed record Contract(
+    string Kind, string Mode, List<string> Outcomes, bool Roles,
+    JsonNode Input, JsonNode? Output, List<string> Raises)
 {
     public static Contract From(JsonObject o) => new(
+        IrDocument.Str(o["kind"]),
+        IrDocument.Str(o["mode"]),
+        IrDocument.Strings(o["outcomes"]),
+        o["roles"]?.GetValue<bool>() ?? false,
         o["input"]?.DeepClone() ?? new JsonObject(),
         o["output"]?.DeepClone(),
         IrDocument.Strings(o["raises"]));

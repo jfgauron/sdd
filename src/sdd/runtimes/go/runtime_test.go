@@ -1,11 +1,14 @@
 package sdd_test
 
 // End-to-end tests of the runner on testdata/calc.spec.yaml (read through `sdd export`,
-// so the sdd CLI must be installed).
+// so the sdd CLI must be installed). Run them with `sdd test -- go test ./...`.
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -18,17 +21,24 @@ type addInput struct {
 	B int `json:"b"`
 }
 
-func add(a, b int, effects *sdd.Effects, role string) (int, error) {
+// add writes added.log in directory, if there is one.
+func add(a, b int, directory, role string) (int, error) {
 	if role != "user" {
 		return 0, errors.New("FORBIDDEN")
 	}
 	if a >= 1000 || b >= 1000 {
 		return 0, errors.New("TOO_BIG")
 	}
-	if effects != nil {
-		effects.Event("Added")
+	if directory != "" {
+		write(directory, "added.log")
 	}
 	return a + b, nil
+}
+
+func write(directory, name string) {
+	if err := os.WriteFile(filepath.Join(directory, name), []byte("x"), 0o600); err != nil {
+		panic(err)
+	}
 }
 
 func sign(n int) (string, error) {
@@ -59,7 +69,7 @@ func doorMachine(allowSame bool) sdd.StateMachine {
 	}
 }
 
-func base() *sdd.Runner { return sdd.New().Specs("testdata").Strict(true).PerfRuns(5) }
+func base() *sdd.Runner { return sdd.New().Specs("testdata/calc.spec.yaml").Strict(true).PerfRuns(5) }
 
 func withRule(r *sdd.Runner) *sdd.Runner {
 	return r.Rule("BR-001", func(row *sdd.Row) (any, error) {
@@ -72,31 +82,40 @@ func withDoor(r *sdd.Runner) *sdd.Runner { return r.StateMachine("door", doorMac
 
 func withPerf(r *sdd.Runner) *sdd.Runner {
 	return r.Performance("add", func() func() {
-		return func() { _, _ = add(1, 2, nil, "user") }
+		return func() { _, _ = add(1, 2, "", "user") }
 	})
 }
 
+// addAs calls add through its contract, in a new directory.
+func addAs(ctx *sdd.Context, input any, f func(directory string) (int, error)) (int, error) {
+	directory, err := os.MkdirTemp("", "sdd")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(directory)
+	return sdd.Call(ctx.Contract("add").In(directory), input, func(any) (int, error) { return f(directory) })
+}
+
 func withAuthz(r *sdd.Runner) *sdd.Runner {
-	return r.Authorization("add", func(role string, effects *sdd.Effects) error {
-		_, err := add(1, 2, effects, role)
+	return r.Authorization("add", func(role string, ctx *sdd.Context) error {
+		_, err := addAs(ctx, addInput{1, 2}, func(directory string) (int, error) {
+			return add(1, 2, directory, role)
+		})
 		return err
 	})
 }
 
-func withTest(r *sdd.Runner) *sdd.Runner {
-	return r.Test("FR-001", "add_numbers", func(ctx *sdd.Context) error {
-		sum, err := sdd.Call(ctx.Contract("add"), addInput{1, 2}, func(i addInput) (int, error) {
-			return add(i.A, i.B, ctx.Effects(), "user")
-		})
-		if err != nil {
-			return err
-		}
-		if sum != 3 {
-			return errors.New("wrong sum")
-		}
-		return ctx.Effects().Verify()
+func adds(ctx *sdd.Context) error {
+	sum, err := addAs(ctx, addInput{1, 2}, func(directory string) (int, error) {
+		return add(1, 2, directory, "user")
 	})
+	if err == nil && sum != 3 {
+		return errors.New("wrong sum")
+	}
+	return err
 }
+
+func withTest(r *sdd.Runner) *sdd.Runner { return r.Test("FR-001", "add_numbers", adds) }
 
 func complete() *sdd.Runner { return withTest(withAuthz(withPerf(withDoor(withRule(base()))))) }
 
@@ -182,11 +201,48 @@ func TestForbiddenTransitionAcceptedFails(t *testing.T) {
 
 func TestUndeclaredSideEffectFails(t *testing.T) {
 	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		ctx.Effects().Event("Added")
-		ctx.Effects().Event("Oops")
-		return ctx.Effects().Verify()
+		_, err := addAs(ctx, addInput{1, 2}, func(directory string) (int, error) {
+			write(directory, "oops")
+			return add(1, 2, directory, "user")
+		})
+		return err
 	})
-	mustContain(t, failure(t, run(t, r), "add"), "undeclared event `Oops`")
+	if message := failure(t, run(t, r), "add"); message !=
+		"side effects do not match FR-001:\n  - undeclared created file `oops`" {
+		t.Error(message)
+	}
+}
+
+func TestASideEffectThatDoesNotHappenFails(t *testing.T) {
+	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
+		_, err := addAs(ctx, addInput{1, 2}, func(string) (int, error) { return 3, nil })
+		return err
+	})
+	mustContain(t, failure(t, run(t, r), "add"), "expected created file `added.log`, none")
+}
+
+func TestWithoutASessionSideEffectsAreUnproven(t *testing.T) {
+	t.Setenv("SDD_SESSION", "")
+	report := run(t, complete())
+	if report.TestsFailed || !report.StrictFailed {
+		t.Fatalf("%+v", report)
+	}
+	if line := report.Coverage[0]; line.Status != sdd.Unproven || !strings.Contains(line.Detail, "`sdd test`") {
+		t.Errorf("%+v", line)
+	}
+}
+
+func TestParallelTestsAreSeenApart(t *testing.T) {
+	r := complete()
+	for n := 0; n < 8; n++ {
+		r.Test("FR-001", "parallel_"+strconv.Itoa(n), func(ctx *sdd.Context) error {
+			ctx.Parallel() // a test of a function runs alone
+			return adds(ctx)
+		})
+	}
+	if report := r.Run(t); report.TestsFailed || report.StrictFailed || len(report.Outcomes) != 18 {
+		t.Fatalf("%+v", report)
+	}
 }
 
 func TestContractInputIsValidated(t *testing.T) {
@@ -221,7 +277,7 @@ func TestUndeclaredErrorFails(t *testing.T) {
 func TestExpectedErrorHelper(t *testing.T) {
 	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
 		guard := ctx.Contract("add")
-		call := func(i addInput) (int, error) { return add(i.A, i.B, nil, "user") }
+		call := func(i addInput) (int, error) { return add(i.A, i.B, "", "user") }
 		if err := sdd.ExpectError(guard, "ERR-001", addInput{1000, 1}, call); err != nil {
 			return err
 		}
@@ -238,23 +294,32 @@ func TestPanicsFailTheTest(t *testing.T) {
 }
 
 func TestForbiddenRoleThatGetsThroughFails(t *testing.T) {
-	r := withTest(withPerf(withDoor(withRule(base())))).Authorization("add", func(_ string, effects *sdd.Effects) error {
-		_, err := add(1, 2, effects, "user")
-		return err
+	r := withTest(withPerf(withDoor(withRule(base())))).Authorization("add", func(_ string, ctx *sdd.Context) error {
+		return adds(ctx)
 	})
 	mustContain(t, failure(t, run(t, r), "calc::add[as-guest]"),
 		"role `guest` may not call `add`, but the call succeeded (expected ERR-003 (FORBIDDEN))")
 }
 
 func TestRefusedCallWithSideEffectsFails(t *testing.T) {
-	r := withTest(withPerf(withDoor(withRule(base())))).Authorization("add", func(role string, effects *sdd.Effects) error {
-		effects.Event("Audit")
-		_, err := add(1, 2, nil, role)
+	r := withTest(withPerf(withDoor(withRule(base())))).Authorization("add", func(role string, ctx *sdd.Context) error {
+		_, err := addAs(ctx, addInput{1, 2}, func(directory string) (int, error) {
+			write(directory, "audit")
+			return add(1, 2, directory, role)
+		})
 		return err
 	})
 	message := failure(t, run(t, r), "calc::add[as-guest]")
 	mustContain(t, message, "refused call had side effects")
-	mustContain(t, message, "undeclared event `Audit`")
+	mustContain(t, message, "undeclared created file `audit`")
+}
+
+func TestRefusedCallThatNobodySawFails(t *testing.T) {
+	r := withTest(withPerf(withDoor(withRule(base())))).Authorization("add", func(role string, _ *sdd.Context) error {
+		_, err := add(1, 2, "", role)
+		return err
+	})
+	mustContain(t, failure(t, run(t, r), "calc::add[as-guest]"), "nobody saw what the refused call of `add` did")
 }
 
 func TestUnknownTestIDIsAConfigurationError(t *testing.T) {
@@ -322,54 +387,9 @@ func TestMissingBindingIsSkippedAndReported(t *testing.T) {
 	mustContain(t, out.String(), "calc: 4/5 spec items covered")
 }
 
-func TestPlainEventEntryMeansExactlyOnce(t *testing.T) {
-	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		ctx.Effects().Event("Added")
-		ctx.Effects().Event("Added")
-		return ctx.Effects().Verify()
-	})
-	message := failure(t, run(t, r), "add")
-	mustContain(t, message, "side effects do not match FR-001:\n  - event `Added`: expected 1, emitted 2")
-}
-
-const autoNote = "(checked after the test, which did not call Verify() or AssertNone())"
-
-func TestUnverifiedTestPassesWhenEffectsMatch(t *testing.T) {
-	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		_, err := add(1, 2, ctx.Effects(), "user")
-		return err
-	})
-	report := run(t, r)
-	if o, _ := report.Outcome("add"); o.Status != sdd.Passed {
-		t.Fatalf("got %+v", o)
-	}
-}
-
-func TestUnverifiedTestFailsWhenEffectsDoNotMatch(t *testing.T) {
-	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		ctx.Effects().Event("Oops")
-		return nil
-	})
-	message := failure(t, run(t, r), "add")
-	if want := "side effects do not match FR-001 " + autoNote + ":\n" +
-		"  - expected event `Added`, not emitted\n" +
-		"  - undeclared event `Oops`"; message != want {
-		t.Fatalf("got:\n%s\nwant:\n%s", message, want)
-	}
-}
-
-func TestAssertNoneReplacesTheAutomaticCheck(t *testing.T) {
-	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		return ctx.Effects().AssertNone()
-	})
-	if o, _ := run(t, r).Outcome("add"); o.Status != sdd.Passed {
-		t.Fatalf("got %+v", o)
-	}
-}
-
 func TestFailingTestKeepsItsOwnMessage(t *testing.T) {
 	r := withAuthz(withPerf(withDoor(withRule(base())))).Test("FR-001", "add", func(ctx *sdd.Context) error {
-		ctx.Effects().Event("Oops")
+		_, _ = addAs(ctx, addInput{1, 2}, func(string) (int, error) { return 3, nil })
 		return errors.New("wrong sum")
 	})
 	if message := failure(t, run(t, r), "add"); message != "wrong sum" {
@@ -377,57 +397,23 @@ func TestFailingTestKeepsItsOwnMessage(t *testing.T) {
 	}
 }
 
-// irDoc is an exported spec document with one requirement without side_effects, one
-// counting an event "any" times, and a contract.
-func irDoc(version int) []byte {
-	return []byte(`{"sdd_ir": ` + strconv.Itoa(version) + `, "specs": [{"source": "x.spec.yaml", "spec": {
-		"feature": "x", "title": "X",
-		"requirements": {
-			"FR-001": {"title": "Free", "side_effects": null},
-			"FR-002": {"title": "Ticks", "side_effects": {"db": {}, "events": [{"name": "Tick", "count": null}],
-				"external_calls": [], "cache_set": [], "cache_invalidated": []}}
-		},
-		"contracts": {"op": {"input": {}, "output": {}, "raises": []}},
-		"rules": {}, "states": {}, "errors": {}, "security": {"authz": {}, "denied_error": null},
-		"performance": {}
-	}}]}`)
-}
-
-func fromIR(t *testing.T, version int) *sdd.Runner {
-	t.Helper()
-	r, err := sdd.New().WithIRJSON(irDoc(version))
+func TestAnotherIRVersionIsRejected(t *testing.T) {
+	r, err := sdd.New().WithIRJSON([]byte(`{"sdd_ir": 1, "specs": []}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return r
-}
-
-func TestRequirementWithoutSideEffectsIsNotCheckedAutomatically(t *testing.T) {
-	r := fromIR(t, 2).
-		Test("FR-001", "free", func(ctx *sdd.Context) error {
-			ctx.Effects().Event("Anything")
-			return nil
-		}).
-		TestFor([]string{"op", "FR-001", "FR-002"}, "ticks", func(ctx *sdd.Context) error {
-			ctx.Effects().Event("Tick")
-			ctx.Effects().Event("Tick")
-			return nil
-		}).
-		Test("FR-002", "no ticks", func(ctx *sdd.Context) error { return nil })
-	report := run(t, r)
-	for _, name := range []string{"free", "ticks"} {
-		if o, _ := report.Outcome(name); o.Status != sdd.Passed {
-			t.Errorf("%s: got %+v", name, o)
-		}
-	}
-	mustContain(t, failure(t, report, "no ticks"),
-		"side effects do not match FR-002 "+autoNote+":\n  - expected event `Tick`, not emitted")
-}
-
-func TestIRVersion1IsRejected(t *testing.T) {
-	_, err := fromIR(t, 1).Execute(sdd.Options{Output: io.Discard})
-	if err == nil {
+	if _, err = r.Execute(sdd.Options{Output: io.Discard}); err == nil {
 		t.Fatal("expected an error")
 	}
-	mustContain(t, err.Error(), "spec document version 1 is not supported (expected 2)")
+	mustContain(t, err.Error(), "spec document version 1 is not supported (expected 4)")
+}
+
+func TestMapKeepsKeyOrder(t *testing.T) {
+	var m sdd.Map[int]
+	if err := json.Unmarshal([]byte(`{"z": 1, "a": 2, "m": 3}`), &m); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(m.Keys, "") != "zam" || m.Len() != 3 {
+		t.Fatalf("got %v", m.Keys)
+	}
 }

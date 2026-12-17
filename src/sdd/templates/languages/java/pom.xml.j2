@@ -15,6 +15,8 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- The sdd test runtime, vendored in {{ vendor_dir }} (refresh it with `sdd vendor`). -->
     <sdd.runtime>${project.basedir}/{{ vendor_dir }}/src/sdd/runtimes/jvm</sdd.runtime>
+    <!-- Empty: the java of Maven. The profile below sets it. -->
+    <sdd.jvm/>
   </properties>
 
   <dependencies>
@@ -77,6 +79,11 @@
         <artifactId>maven-surefire-plugin</artifactId>
         <version>3.7.0</version>
         <configuration>
+          <!-- sdd sees the process of the tests from its start. -->
+          <jvm>${sdd.jvm}</jvm>
+          <environmentVariables>
+            <SDD_JAVA>${java.home}/bin/java</SDD_JAVA>
+          </environmentVariables>
           <!-- Test reports use the tests' names (greeting::BR-001[1], greetAPersonByName...). -->
           <statelessTestsetReporter implementation="org.apache.maven.plugin.surefire.extensions.junit5.JUnit5Xml30StatelessReporter">
             <usePhrasedTestCaseMethodName>true</usePhrasedTestCaseMethodName>
@@ -85,4 +92,18 @@
       </plugin>
     </plugins>
   </build>
+
+  <profiles>
+    <profile>
+      <id>sdd</id>
+      <activation>
+        <os>
+          <family>unix</family>
+        </os>
+      </activation>
+      <properties>
+        <sdd.jvm>${sdd.runtime}/bin/java</sdd.jvm>
+      </properties>
+    </profile>
+  </profiles>
 </project>

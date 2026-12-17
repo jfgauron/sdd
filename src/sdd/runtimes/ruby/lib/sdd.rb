@@ -13,24 +13,29 @@
 #   Sdd.rule("BR-001") { |total_cents:| { status: approve(total_cents) } }   # or raise the row's error
 #   Sdd.state_machine("order", OrderLifecycle.new)   # start(state), apply(entity, target), state_of(entity)
 #   Sdd.performance("place_order") { svc = setup; -> { svc.place_order(...) } }
-#   Sdd.authorization("place_order") { |role, effects| place_as(role, effects) }
+#   Sdd.authorization("place_order") do |role, ctx|
+#     ctx.interface("place_order").use(headers: { "X-Role": role }, body: { item: "tea" })
+#   end
 #
 # Requirement tests are ordinary examples tagged with what they verify:
 #
 #   it "places an order", spec: "FR-001" do
-#     place = sdd_contract("place_order") { |input| service.place_order(**input) }
-#     place.call(customer_id: 42)
-#     sdd_effects.verify   # or sdd_effects.assert_none on a failure path
+#     sdd_interface("place_order").use(body: { item: "tea" }).expect(201)
 #   end
 #
-# An example that calls neither is verified automatically when it ends, against each of
-# its requirements that declares side_effects.
+#   it "writes a report", spec: "FR-002" do
+#     report = sdd_contract("report", directory: dir) { |input| Report.write(input[:day], dir) }
+#     report.call(day: "2026-01-31")
+#   end
+#
+# `sdd test` runs them: it sees what leaves the program, and compares that with the
+# side_effects of the requirement.
 #
 # Errors are matched to the spec's error catalog by code: an exception's `code` (e.g.
 # "CART_EMPTY") must equal an error's `code` or ID ("ERR-001"). Register
 # `Sdd.error_code { |exception| ... }` to read codes some other way.
 module Sdd
-  # A spec violation found by a guard, the effects recorder or a generated example.
+  # A spec violation found by a guard, `sdd test` or a generated example.
   class Failure < StandardError; end
 
   # A problem with the configuration (unknown IDs, bindings for unknown items...).
@@ -58,8 +63,8 @@ module Sdd
     end
 
     # Bind the authorization matrix for a contract: the block calls it as `role` with
-    # otherwise valid inputs, and wires `effects` into its test doubles (a refused call
-    # must leave it empty).
+    # otherwise valid inputs, through the Context that it gets (a refused call must have no
+    # side effects). It raises if the call is refused, or returns the Answer of an interface.
     def authorization(contract, callable = nil, &block)
       register(:authorization, contract, callable || block)
     end
@@ -70,6 +75,7 @@ module Sdd
     end
 
     def error_code_of(error)
+      return error.code if error.is_a?(CatalogError)
       return @error_code.call(error) if @error_code
 
       error.respond_to?(:code) ? error.code : nil
@@ -96,8 +102,12 @@ end
 
 require_relative "sdd/json"
 require_relative "sdd/index"
-require_relative "sdd/effects"
-require_relative "sdd/effects_comparison"
+require_relative "sdd/session"
+require_relative "sdd/cli"
+require_relative "sdd/talk"
 require_relative "sdd/contract"
+require_relative "sdd/interface"
+require_relative "sdd/context"
 require_relative "sdd/checks"
+require_relative "sdd/coverage"
 require_relative "sdd/suite"

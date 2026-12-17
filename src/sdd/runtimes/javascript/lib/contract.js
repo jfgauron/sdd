@@ -2,6 +2,7 @@ import Ajv2020Module from "ajv/dist/2020.js";
 import addFormatsModule from "ajv-formats";
 
 import { Failure, describe, errorCode } from "./failure.js";
+import { sddOptions } from "./session.js";
 
 const Ajv2020 = Ajv2020Module.default ?? Ajv2020Module;
 const addFormats = addFormatsModule.default ?? addFormatsModule;
@@ -13,7 +14,7 @@ const compiled = new WeakMap();
 const isPromise = (value) => value != null && typeof value.then === "function";
 
 /** Validate `instance` against a JSON Schema (formats included); throws a Failure. */
-export function validate(schema, instance, what) {
+function validate(schema, instance, what) {
   let check = compiled.get(schema);
   if (!check) {
     try {
@@ -41,14 +42,35 @@ function toJson(value) {
   return value === undefined ? null : JSON.parse(JSON.stringify(value));
 }
 
+/** An error of the catalog: an authorization binding can throw it. */
+class DeclaredError extends Error {
+  constructor(message, cause) {
+    super(message, { cause });
+    this.name = "DeclaredError";
+    this.code = errorCode(cause);
+  }
+}
+
 /** Calls an implementation and enforces its contract. Get one with `ctx.contract(name)`. */
 export class ContractGuard {
   #spec;
+  #options;
+  #used;
+  #talk;
 
-  constructor(spec, name) {
+  /** `used()` records each use. */
+  constructor(spec, name, options, used, talk) {
     const contract = spec.contracts?.[name];
     if (!contract) throw new Failure(`unknown contract \`${name}\` in ${spec.feature}`);
+    if (contract.mode !== "call") {
+      throw new Failure(
+        `contract \`${name}\` is a ${contract.kind} interface, not a function: use interface(${JSON.stringify(name)}, { ... })`,
+      );
+    }
     this.#spec = spec;
+    this.#options = options;
+    this.#used = used;
+    this.#talk = talk;
     this.name = name;
     this.contract = contract;
   }
@@ -59,7 +81,6 @@ export class ContractGuard {
    * promise if `fn` is async).
    */
   call(input, fn) {
-    this.#checkInput(input);
     const succeeded = (value) => {
       if (this.contract.output) {
         validate(this.contract.output, toJson(value), `${this.name} output`);
@@ -69,22 +90,15 @@ export class ContractGuard {
     const failed = (error) => {
       if (error instanceof Failure) throw error;
       const id = this.#declared(error);
-      throw new Failure(`\`${this.name}\` failed with ${id} (${errorCode(error)}): ${describe(error)}`);
+      throw new DeclaredError(`\`${this.name}\` failed with ${id} (${errorCode(error)}): ${describe(error)}`, error);
     };
-    let result;
-    try {
-      result = fn(input);
-    } catch (error) {
-      failed(error);
-    }
-    return isPromise(result) ? result.then(succeeded, failed) : succeeded(result);
+    return this.#run(input, fn, succeeded, failed);
   }
 
   /** Validate `input`, call `fn(input)`, and require it to fail with `errorId`. */
   expectError(errorId, input, fn) {
     const expected = this.#spec.errors?.[errorId];
     if (!expected) throw new Failure(`unknown error ${errorId}`);
-    this.#checkInput(input);
     const succeeded = () => {
       throw new Failure(`expected ${errorId} (${expected.code}), but \`${this.name}\` succeeded`);
     };
@@ -97,17 +111,40 @@ export class ContractGuard {
         );
       }
     };
+    return this.#run(input, fn, succeeded, failed);
+  }
+
+  /** Call `fn(input)` while sdd looks at what leaves the process. */
+  #run(input, fn, succeeded, failed) {
+    validate(this.contract.input, toJson(input), `${this.name} input`);
+    this.#used();
+    const asked = { contract: `${this.#spec.feature}:${this.name}`, options: sddOptions(this.#options) };
+    this.#talk.tell("begin", asked);
+    const ended = this.#talk.start(this.name);
+    const end = (failure) => {
+      if (ended()) this.#talk.tell("end", { ...asked, failed: failure });
+    };
     let result;
     try {
       result = fn(input);
     } catch (error) {
+      end(true);
       return failed(error);
     }
-    return isPromise(result) ? result.then(succeeded, failed) : succeeded();
-  }
-
-  #checkInput(input) {
-    validate(this.contract.input, toJson(input), `${this.name} input`);
+    if (isPromise(result)) {
+      return result.then(
+        (value) => {
+          end(false);
+          return succeeded(value);
+        },
+        (error) => {
+          end(true);
+          return failed(error);
+        },
+      );
+    }
+    end(false);
+    return succeeded(result);
   }
 
   #declared(error) {

@@ -1,27 +1,31 @@
 // Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-// `npm test` runs them. Rules for writing them: `sdd guide`.
+// `npm test` runs them: sdd sees what the code does outside the program, and compares that with
+// the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after } from "node:test";
 
 import { Runner } from "sdd";
 
 import { greet } from "../src/greeting.js";
 
-/** Test double that reports to the sdd effects recorder. */
-const fakeEvents = (effects) => ({ publish: (name) => effects.event(name) });
+const base = mkdtempSync(join(tmpdir(), "greeting-"));
+after(() => rmSync(base, { recursive: true }));
+const newDirectory = () => mkdtempSync(join(base, "test-"));
 
 await new Runner({ specs: ["spec"], strict: true })
   // Bindings: how the tests generated from the spec call the code.
-  .rule("BR-001", ({ name }) => ({ message: greet({ name }).message }))
+  .rule("BR-001", ({ name }) => ({ message: greet({ name }, newDirectory()).message }))
   // Requirement tests.
   .test("FR-001", "greet a person by name", (ctx) => {
-    const events = fakeEvents(ctx.effects);
-    const greeting = ctx.contract("greet").call({ name: "Ada" }, (r) => greet(r, events));
+    const directory = newDirectory();
+    const greeting = ctx.contract("greet", { directory }).call({ name: "Ada" }, (r) => greet(r, directory));
     assert.equal(greeting.message, "Hello, Ada!");
-    ctx.effects.verify();
   })
   .test("FR-002", "a blank name is rejected", (ctx) => {
-    const events = fakeEvents(ctx.effects);
-    ctx.contract("greet").expectError("ERR-001", { name: "   " }, (r) => greet(r, events));
-    ctx.effects.verify();
+    const directory = newDirectory();
+    ctx.contract("greet", { directory }).expectError("ERR-001", { name: "   " }, (r) => greet(r, directory));
   })
   .run();

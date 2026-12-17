@@ -1,0 +1,6 @@
+services:
+  billing:
+    fake: http
+    env: BILLING_URL
+    operations:
+      charge: { request: "POST /charges", answer: { status: 201, body: {} } }

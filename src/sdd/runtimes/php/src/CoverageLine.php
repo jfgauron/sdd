@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Sdd;
 
-/** Coverage status of one spec item: passed, failed, skipped or missing. */
+/** Coverage status of one spec item: passed, failed, skipped, missing or unproven. */
 final class CoverageLine
 {
     public function __construct(

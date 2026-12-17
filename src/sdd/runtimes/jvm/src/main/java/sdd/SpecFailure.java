@@ -1,6 +1,6 @@
 package sdd;
 
-/** A spec violation found by a guard, a generated test or the effects recorder. */
+/** A spec violation found by a guard, a generated test or {@code sdd test}. */
 public class SpecFailure extends AssertionError {
     private static final long serialVersionUID = 1L;
 

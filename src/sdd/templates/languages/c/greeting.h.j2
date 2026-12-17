@@ -6,15 +6,10 @@
 extern "C" {
 #endif
 
-/* Where events go: `publish(context, name)`. */
-typedef struct greeting_events {
-  void (*publish)(void *context, const char *name);
-  void *context;
-} greeting_events;
-
 typedef enum greeting_error {
   GREETING_OK = 0,
   GREETING_EMPTY_NAME, /* the name is empty or blank */
+  GREETING_NOT_LOGGED, /* greetings.log cannot be written */
 } greeting_error;
 
 #define GREETING_MESSAGE_SIZE 512
@@ -23,8 +18,9 @@ typedef struct greeting {
   char message[GREETING_MESSAGE_SIZE];
 } greeting;
 
-/* Greets `name` into `*out`. `events` may be NULL. Returns GREETING_OK or an error. */
-greeting_error greet(const char *name, const greeting_events *events, greeting *out);
+/* Greets `name` into `*out`, and adds the name to greetings.log in `directory`. Returns
+ * GREETING_OK or an error. */
+greeting_error greet(const char *name, const char *directory, greeting *out);
 
 /* The spec's error code for an error ("EMPTY_NAME"). */
 const char *greeting_error_code(greeting_error error);

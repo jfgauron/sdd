@@ -6,7 +6,7 @@ using System.Text.Json.Nodes;
 
 namespace Sdd;
 
-/// <summary>A spec violation found by a guard, a generated test or the effects recorder.</summary>
+/// <summary>A spec violation found by a guard, a generated test or `sdd test`.</summary>
 public class SddFailure(string message) : Exception(message);
 
 /// <summary>The runner's configuration does not match the specs (unknown IDs, bad bindings, unreadable specs).</summary>
@@ -17,7 +17,7 @@ public class SddConfigurationException(string message) : Exception(message);
 /// Your own exceptions work too: any exception with a public <c>Code</c> (or
 /// <c>ErrorCode</c>) property is matched to the catalog by that code.
 /// </summary>
-public class SpecError(string code, string? message = null) : Exception(message ?? code)
+public class SpecError(string code, string? message = null, Exception? inner = null) : Exception(message ?? code, inner)
 {
     public string Code { get; } = code;
 }

@@ -1,29 +1,23 @@
 # frozen_string_literal: true
 
-# Requirement tests: each one is tagged with the spec item it verifies.
+require "tmpdir"
 
-# Test double that reports to the sdd effects recorder.
-class FakeEvents
-  def initialize(effects)
-    @effects = effects
-  end
-
-  def publish(name)
-    @effects.event(name)
-  end
-end
-
+# Requirement tests: each one is tagged with the spec item it verifies. `bundle exec rspec`
+# runs them. sdd sees what the code does outside the program, and compares that with the
+# `side_effects` of the requirement.
 RSpec.describe {{ pascal }}::Greeting do
-  let(:events) { FakeEvents.new(sdd_effects) }
-  let(:greet) { sdd_contract("greet") { |input| described_class.greet(input[:name], events: events) } }
+  let(:directory) { Dir.mktmpdir }
+  let(:greet) do
+    sdd_contract("greet", directory: directory) { |input| described_class.greet(input[:name], directory) }
+  end
+
+  after { FileUtils.remove_entry(directory) }
 
   it "greets a person by name", spec: "FR-001" do
     expect(greet.call(name: "Ada")).to eq(message: "Hello, Ada!")
-    sdd_effects.verify
   end
 
   it "rejects a blank name", spec: "FR-002" do
     greet.expect_error("ERR-001", name: "   ")
-    sdd_effects.verify
   end
 end

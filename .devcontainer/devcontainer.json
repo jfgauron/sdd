@@ -4,7 +4,7 @@
     "dockerfile": "Dockerfile",
     "context": ".."
   },
-  "postCreateCommand": "pip install -e '.[dev]' && sdd schema -o schema/spec.schema.json && sdd render examples/orders/spec -o examples/orders/docs",
+  "postCreateCommand": "pip install -e '.[dev]' && pip install -e examples/shop && sdd schema -o schema/spec.schema.json && sdd render examples/orders/spec -o examples/orders/docs && sdd render examples/shop/spec -o examples/shop/docs",
   "customizations": {
     "vscode": {
       "extensions": [

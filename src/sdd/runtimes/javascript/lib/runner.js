@@ -2,10 +2,11 @@ import { execFileSync } from "node:child_process";
 import { performance as clock } from "node:perf_hooks";
 
 import { ContractGuard, errorIdFor } from "./contract.js";
-import { Effects, autoVerify, compare } from "./effects.js";
 import { Failure, describe, errorCode } from "./failure.js";
+import { Answer, InterfaceGuard } from "./interface.js";
+import { Service, Talk, notSeen, sddBin } from "./session.js";
 
-export const IR_VERSION = 2;
+export const IR_VERSION = 4;
 
 const SECTIONS = ["requirements", "contracts", "rules", "states", "errors"];
 
@@ -57,7 +58,7 @@ class Index {
 }
 
 function loadIr(paths, root) {
-  const bin = process.env.SDD_BIN || "sdd";
+  const bin = sddBin();
   let output;
   try {
     output = execFileSync(bin, ["export", ...paths], {
@@ -83,6 +84,8 @@ function hint([, kind, name]) {
   switch (kind) {
     case "requirement":
       return `no test registered with .test(${JSON.stringify(name)}, ...)`;
+    case "outcome":
+      return "no passing test saw it";
     case "rule":
       return missingBinding("rule", name);
     case "state":
@@ -94,16 +97,23 @@ function hint([, kind, name]) {
   }
 }
 
+/** The contracts that the authorization matrix applies to. */
+const roleContracts = (spec) =>
+  Object.keys(spec.contracts ?? {}).filter((name) => spec.contracts[name].roles);
+
 function coverageKeys(index) {
   const keys = [];
   for (const spec of index.specs) {
     const f = spec.feature;
     for (const id of Object.keys(spec.requirements ?? {})) keys.push([f, "requirement", id]);
+    for (const [id, contract] of Object.entries(spec.contracts ?? {})) {
+      for (const outcome of contract.outcomes) keys.push([f, "outcome", `${id}.${outcome}`]);
+    }
     for (const id of Object.keys(spec.rules ?? {})) keys.push([f, "rule", id]);
     for (const id of Object.keys(spec.states ?? {})) keys.push([f, "state", id]);
     for (const id of Object.keys(spec.performance ?? {})) keys.push([f, "performance", id]);
     if (Object.keys(spec.security?.authz ?? {}).length) {
-      for (const id of Object.keys(spec.contracts ?? {})) keys.push([f, "authorization", id]);
+      for (const id of roleContracts(spec)) keys.push([f, "authorization", id]);
     }
   }
   return keys;
@@ -114,6 +124,10 @@ function label(index, [feature, kind, name]) {
   switch (kind) {
     case "requirement":
       return `${name} ${spec.requirements[name].title}`;
+    case "outcome": {
+      const dot = name.indexOf(".");
+      return `outcome ${name.slice(dot + 1)} of \`${name.slice(0, dot)}\``;
+    }
     case "rule":
       return `${name} ${spec.rules[name].title}`;
     case "state":
@@ -134,6 +148,18 @@ function coverageKind(spec, id) {
   return null;
 }
 
+let last = Promise.resolve();
+
+/**
+ * Run `body` after all others of this process: sdd cannot tell apart two functions that run
+ * at the same time in one process.
+ */
+function alone(body) {
+  const result = last.then(body);
+  last = result.catch(() => {});
+  return result;
+}
+
 /** Builds and runs the spec tests. */
 export class Runner {
   #specPaths = ["spec"];
@@ -146,6 +172,12 @@ export class Runner {
   #performance = [];
   #authorization = [];
   #tests = [];
+  #index = null;
+  /** Each use of a contract: "test\0feature\0contract\0outcome" (no outcome for a function). */
+  #uses = new Set();
+  /** What sdd saw: "test\0feature:requirement", and why for the others. */
+  #proven = new Set();
+  #unproven = new Map();
 
   /** @param {{specs?: string[], strict?: boolean, perfRuns?: number, root?: string, ir?: object}} [options] */
   constructor(options = {}) {
@@ -156,32 +188,72 @@ export class Runner {
     if (options.ir) this.#ir = options.ir;
   }
 
-  /** Bind a business rule: `fn(inputs)` returns the row's outputs or throws its error. */
+  /** Bind a business rule: `fn(inputs, ctx)` returns the row's outputs or throws its error. */
   rule(id, fn) {
     this.#rules.push([id, fn]);
     return this;
   }
 
-  /** Bind a state machine: `{start(state), apply(entity, target), stateOf(entity)}`. */
+  /** Bind a state machine: `{start(state, ctx), apply(entity, target, ctx), stateOf(entity, ctx)}`. */
   stateMachine(name, machine) {
     this.#states.push([name, machine]);
     return this;
   }
 
-  /** Bind a performance budget: `factory()` does the setup and returns the code to time. */
+  /** Bind a performance budget: `factory(ctx)` does the setup and returns the code to time. */
   performance(contract, factory) {
     this.#performance.push([contract, factory]);
     return this;
   }
 
   /**
-   * Bind the authorization matrix for a contract: `fn(role, effects)` calls it as `role`
-   * with otherwise valid inputs. Wire `effects` into your test doubles: a refused call
-   * must leave it empty.
+   * Bind the authorization matrix for a contract: `fn(role, ctx)` uses it as `role`
+   * with otherwise valid inputs. Use the contract through `ctx`: a refused call must have
+   * no side effects.
    */
   authorization(contract, fn) {
     this.#authorization.push([contract, fn]);
     return this;
+  }
+
+  /** What a test or a binding gets. `home` is the spec where names are looked up first. */
+  #context(talk, home) {
+    const used = (spec, contract) => (outcome = "") =>
+      this.#uses.add([talk.test, spec.feature, contract, outcome].join("\0"));
+    return {
+      contract: (name, options = {}) => {
+        const [spec, id] = this.#index.resolveIn(name, "contracts", home);
+        return new ContractGuard(spec, id, options, used(spec, id), talk);
+      },
+      interface: (name, options = {}) => {
+        const [spec, id] = this.#index.resolveIn(name, "contracts", home);
+        if (spec.contracts[id].mode === "call") {
+          throw new Failure(`contract \`${id}\` is a function: use contract(${JSON.stringify(id)})`);
+        }
+        return new InterfaceGuard(spec, id, options, used(spec, id), talk);
+      },
+      service: (name) => new Service(name, talk),
+    };
+  }
+
+  /** Run one test, then ask sdd what it saw. */
+  #try(trial) {
+    return alone(async () => {
+      const specs = { paths: this.#specPaths, root: this.#root };
+      const talk = new Talk(trial.name, specs, trial.requirements);
+      try {
+        await trial.body(this.#context(talk, trial.home), talk);
+      } catch (error) {
+        await talk.finish().catch(() => {}); // the test keeps its own failure
+        throw error;
+      }
+      const { problems, proven, unproven } = await talk.finish();
+      for (const requirement of proven) this.#proven.add(`${trial.name}\0${requirement}`);
+      for (const [requirement, why] of Object.entries(unproven)) {
+        this.#unproven.set(`${trial.name}\0${requirement}`, why);
+      }
+      if (problems.length) throw new Failure(problems.join("\n"));
+    });
   }
 
   /** Register a test verifying one or more spec items (`"FR-001"` or `["FR-001", "FR-002"]`). */
@@ -190,7 +262,7 @@ export class Runner {
     return this;
   }
 
-  /** The tests to run: [{name, keys, body?, skip?}]. Throws on configuration errors. */
+  /** The tests to run: [{name, home, keys, requirements?, body?, skip?}]. Throws on configuration errors. */
   plan() {
     const ir = this.#ir ?? loadIr(this.#specPaths, this.#root);
     if (ir.sdd_ir !== IR_VERSION) {
@@ -199,6 +271,10 @@ export class Runner {
       );
     }
     const index = new Index(ir);
+    this.#index = index;
+    this.#uses.clear();
+    this.#proven.clear();
+    this.#unproven.clear();
     const problems = [];
     const bind = (entries, section, method) => {
       const bound = new Map();
@@ -225,8 +301,9 @@ export class Runner {
         rule.decision_table.forEach((_, i) => {
           trials.push({
             name: `${f}::${ruleId}[${i + 1}]`,
+            home: spec,
             keys: [[f, "rule", ruleId]],
-            body: fn && (() => checkRuleRow(spec, ruleId, i + 1, fn)),
+            body: fn && ((ctx) => checkRuleRow(spec, ruleId, i + 1, fn, ctx)),
             skip: missingBinding("rule", ruleId),
           });
         });
@@ -236,8 +313,9 @@ export class Runner {
         for (const source of Object.keys(machine.transitions)) {
           trials.push({
             name: `${f}::${machineName}[${source}]`,
+            home: spec,
             keys: [[f, "state", machineName]],
-            body: binding && (() => checkState(binding, machineName, machine, source)),
+            body: binding && ((ctx) => checkState(binding, machineName, machine, source, ctx)),
             skip: missingBinding("stateMachine", machineName),
           });
         }
@@ -247,8 +325,9 @@ export class Runner {
         const factory = perf.get(`${f}\0${contract}`);
         trials.push({
           name: `${f}::${contract}[performance]`,
+          home: spec,
           keys: [[f, "performance", contract]],
-          body: latency && factory && (() => checkPerformance(contract, budget, factory, this.#perfRuns)),
+          body: latency && factory && ((ctx) => checkPerformance(contract, budget, factory, this.#perfRuns, ctx)),
           skip: latency
             ? missingBinding("performance", contract)
             : "throughput budgets need a load test; only latency is checked here",
@@ -256,13 +335,14 @@ export class Runner {
       }
       const roles = Object.keys(spec.security?.authz ?? {});
       if (roles.length) {
-        for (const contract of Object.keys(spec.contracts ?? {})) {
+        for (const contract of roleContracts(spec)) {
           const fn = authz.get(`${f}\0${contract}`);
           for (const role of roles) {
             trials.push({
               name: `${f}::${contract}[as-${role}]`,
+              home: spec,
               keys: [[f, "authorization", contract]],
-              body: fn && (() => checkAuthorization(spec, contract, role, fn)),
+              body: fn && ((ctx, talk) => checkAuthorization(spec, contract, role, fn, ctx, talk)),
               skip: missingBinding("authorization", contract),
             });
           }
@@ -273,7 +353,6 @@ export class Runner {
     for (const [ids, name, fn] of this.#tests) {
       const keys = [];
       const requirements = [];
-      const declared = [];
       let home = null;
       for (const ref of ids) {
         try {
@@ -281,35 +360,12 @@ export class Runner {
           home = spec;
           const kind = coverageKind(spec, id);
           if (kind) keys.push([spec.feature, kind, id]);
-          if (spec.requirements?.[id]) {
-            requirements.push(`${spec.feature}:${id}`);
-            declared.push([id, spec.requirements[id].side_effects ?? null]);
-          }
+          if (spec.requirements?.[id]) requirements.push(`${spec.feature}:${id}`);
         } catch (error) {
           problems.push(`.test(${JSON.stringify(ref)}, ${JSON.stringify(name)}): ${error.message}`);
         }
       }
-      const requirement = requirements.length === 1 ? requirements[0] : null;
-      const resolveRequirement = (ref) => {
-        const [spec, id] = index.resolveIn(ref, "requirements");
-        return { id, sideEffects: spec.requirements[id].side_effects ?? null };
-      };
-      trials.push({
-        name,
-        keys,
-        body: async () => {
-          const effects = new Effects(resolveRequirement, requirement);
-          const ctx = {
-            effects,
-            contract(contractName) {
-              const [spec, id] = index.resolveIn(contractName, "contracts", home);
-              return new ContractGuard(spec, id);
-            },
-          };
-          await fn(ctx);
-          autoVerify(effects, declared);
-        },
-      });
+      trials.push({ name, home, keys, requirements, body: fn });
     }
 
     if (problems.length) {
@@ -332,7 +388,7 @@ export class Runner {
         continue;
       }
       try {
-        await trial.body();
+        await this.#try(trial);
         outcomes.set(trial.name, { status: "passed" });
       } catch (error) {
         outcomes.set(trial.name, { status: "failed", message: messageOf(error) });
@@ -363,7 +419,7 @@ export class Runner {
       }
       test(trial.name, async () => {
         try {
-          await trial.body();
+          await this.#try(trial);
           outcomes.set(trial.name, { status: "passed" });
         } catch (error) {
           outcomes.set(trial.name, { status: "failed", message: messageOf(error) });
@@ -381,17 +437,43 @@ export class Runner {
   }
 
   #report(index, trials, outcomes, filtered) {
+    const passing = (name) => outcomes.get(name)?.status === "passed";
+    const uses = [...this.#uses].map((use) => use.split("\0")).filter(([test]) => passing(test));
+    /** The contract of a requirement when none of its passing tests used it. */
+    const unusedContract = ([feature, kind, name], linked) => {
+      if (kind !== "requirement") return null;
+      const { contract } = index.specs.find((s) => s.feature === feature).requirements[name];
+      const used = uses.some(([t, f, c]) => f === feature && c === contract && linked.some((l) => l.name === t));
+      return used ? null : contract;
+    };
+    /** Why nobody knows that the declared side effects are the real ones. */
+    const whyUnproven = ([feature, kind, name], linked) => {
+      if (kind !== "requirement") return null;
+      const spec = index.specs.find((s) => s.feature === feature);
+      if (spec.requirements[name].side_effects == null) return null;
+      const shown = linked.filter((t) => passing(t.name)).map((t) => `${t.name}\0${feature}:${name}`);
+      if (shown.some((key) => this.#proven.has(key))) return null;
+      const told = shown.map((key) => this.#unproven.get(key)).find(Boolean);
+      return `its side effects are not proven: ${notSeen() || told || "no passing test of it used a contract"}`;
+    };
     const coverage = coverageKeys(index).map((key) => {
-      const results = trials
-        .filter((t) => t.keys.some((k) => sameKey(k, key)))
-        .map((t) => outcomes.get(t.name))
-        .filter(Boolean);
+      const linked = trials.filter((t) => t.keys.some((k) => sameKey(k, key)));
+      const seen = uses.filter(([, f, c, outcome]) => outcome && sameKey([f, "outcome", `${c}.${outcome}`], key));
+      const results = [
+        ...seen.map(() => ({ status: "passed" })),
+        ...linked.map((t) => outcomes.get(t.name)).filter(Boolean),
+      ];
       const failed = results.filter((o) => o.status === "failed").length;
       const passed = results.filter((o) => o.status === "passed").length;
       let status;
       let detail;
       if (failed) [status, detail] = ["failed", `${failed} failing test(s)`];
-      else if (passed) [status, detail] = ["passed", `${results.length} test(s)`];
+      else if (passed && unusedContract(key, linked)) {
+        status = "unproven";
+        detail = `no passing test of it used \`${unusedContract(key, linked)}\` through sdd`;
+      } else if (passed && whyUnproven(key, linked)) {
+        [status, detail] = ["unproven", whyUnproven(key, linked)];
+      } else if (passed) [status, detail] = ["passed", `${results.length} test(s)`];
       else if (results[0]?.status === "skipped") [status, detail] = ["skipped", results[0].message];
       else [status, detail] = ["missing", hint(key)];
       return { feature: key[0], item: label(index, key), status, detail };
@@ -426,7 +508,7 @@ function messageOf(error) {
 
 // --- checks --------------------------------------------------------------------------
 
-async function checkRuleRow(spec, ruleId, rowNumber, fn) {
+async function checkRuleRow(spec, ruleId, rowNumber, fn, ctx) {
   const rule = spec.rules[ruleId];
   const row = rule.decision_table[rowNumber - 1];
   const inputs = Object.fromEntries(rule.inputs.filter((n) => n in row).map((n) => [n, row[n]]));
@@ -435,7 +517,7 @@ async function checkRuleRow(spec, ruleId, rowNumber, fn) {
   const expected = row.error;
   let outputs;
   try {
-    outputs = await fn({ ...inputs });
+    outputs = await fn({ ...inputs }, ctx);
   } catch (error) {
     const code = errorCode(error);
     if (!expected) throw new Failure(`${at}: threw ${describe(error)}`);
@@ -462,24 +544,24 @@ async function checkRuleRow(spec, ruleId, rowNumber, fn) {
   if (mismatches.length) throw new Failure(`${at}:\n  ${mismatches.join("\n  ")}`);
 }
 
-async function checkState(machine, name, spec, source) {
-  const first = await machine.start(source);
-  const state = await machine.stateOf(first);
+async function checkState(machine, name, spec, source, ctx) {
+  const first = await machine.start(source, ctx);
+  const state = await machine.stateOf(first, ctx);
   if (state !== source) {
     throw new Failure(`start(${JSON.stringify(source)}) returned an entity in state ${JSON.stringify(state)}`);
   }
   const allowed = spec.transitions[source];
   const problems = [];
   for (const target of Object.keys(spec.transitions)) {
-    const entity = await machine.start(source);
+    const entity = await machine.start(source, ctx);
     const isAllowed = allowed.includes(target);
     let refusal = null;
     try {
-      await machine.apply(entity, target);
+      await machine.apply(entity, target, ctx);
     } catch (error) {
       refusal = error;
     }
-    const now = await machine.stateOf(entity);
+    const now = await machine.stateOf(entity, ctx);
     if (refusal && isAllowed) {
       problems.push(`${source} -> ${target} is allowed but failed: ${describe(refusal)}`);
     } else if (refusal && now !== source) {
@@ -495,8 +577,8 @@ async function checkState(machine, name, spec, source) {
   }
 }
 
-async function checkPerformance(name, budget, factory, runs) {
-  const work = await factory();
+async function checkPerformance(name, budget, factory, runs, ctx) {
+  const work = await factory(ctx);
   for (let i = 0; i < Math.min(runs, 3); i++) await work();
   const samples = [];
   for (let i = 0; i < runs; i++) {
@@ -516,14 +598,14 @@ async function checkPerformance(name, budget, factory, runs) {
   if (problems.length) throw new Failure(`\`${name}\` over ${runs} runs:\n  - ${problems.join("\n  - ")}`);
 }
 
-async function checkAuthorization(spec, contract, role, fn) {
+async function checkAuthorization(spec, contract, role, fn, ctx, talk) {
   const allowed = spec.security.authz[role].includes(contract);
   const deniedId = spec.security.denied_error ?? null;
   const denial = deniedId ? `${deniedId} (${spec.errors[deniedId].code})` : "an error";
-  const effects = new Effects();
   let refusal = null;
   try {
-    await fn(role, effects);
+    const result = await fn(role, ctx);
+    if (result instanceof Answer && result.exception) throw result.exception;
   } catch (error) {
     if (error instanceof Failure) throw error;
     refusal = error;
@@ -542,10 +624,10 @@ async function checkAuthorization(spec, contract, role, fn) {
     );
   }
   if (allowed) throw new Failure(`role \`${role}\` may call \`${contract}\`, but was denied`);
-  const problems = compare({}, effects.recorded());
-  if (problems.length) {
+  talk.denied = true;
+  if (!notSeen() && !talk.used) {
     throw new Failure(
-      `role \`${role}\` was refused \`${contract}\`, but the refused call had side effects:\n  - ${problems.join("\n  - ")}`,
+      `nobody saw what the refused call of \`${contract}\` did: the binding must use the contract through its ctx`,
     );
   }
 }

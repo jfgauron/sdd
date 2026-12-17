@@ -2,9 +2,9 @@
 
 Gem::Specification.new do |s|
   s.name = "sdd"
-  s.version = "0.1.0"
-  s.summary = "Ruby runtime for sdd specs: generated RSpec examples, effects recorder, " \
-              "contract guard, coverage."
+  s.version = "0.2.0"
+  s.summary = "Ruby runtime for sdd specs: generated RSpec examples, guards of contracts, " \
+              "coverage."
   s.authors = ["Jean-Frederic Gauron"]
   s.license = "MIT-0"
   s.files = Dir.chdir(__dir__) { Dir["lib/**/*.rb"] }

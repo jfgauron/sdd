@@ -19,4 +19,5 @@
     <!-- sdd is vendored in {{ vendor_dir }} (refresh it with `sdd vendor`). -->
     <ProjectReference Include="../{{ vendor_dir }}/src/sdd/runtimes/dotnet/Sdd.csproj" />
   </ItemGroup>
+  <Import Project="../{{ vendor_dir }}/src/sdd/runtimes/dotnet/Sdd.targets" />
 </Project>

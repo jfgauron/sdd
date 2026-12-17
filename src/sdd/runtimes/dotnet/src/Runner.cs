@@ -1,5 +1,6 @@
 // The test runner: generated tests, registered tests, coverage and strict mode.
 
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.Json;
@@ -45,31 +46,78 @@ public sealed class Row
     public JsonNode? Value(string name) => _values[name];
 }
 
-/// <summary>What a registered test gets: the effects recorder and contract guards.</summary>
+/// <summary>What a test gets: guards of contracts, and the services of tests/wiring.yaml.</summary>
 public sealed class SpecContext
 {
     private readonly Index _index;
-    private readonly int? _feature;
+    private readonly ConcurrentDictionary<ContractUse, bool> _uses;
     private readonly JsonSerializerOptions _json;
+    private readonly SpecCase _test;
 
-    internal SpecContext(Index index, Effects effects, int? feature, JsonSerializerOptions json)
+    internal SpecContext(
+        Index index, ConcurrentDictionary<ContractUse, bool> uses, JsonSerializerOptions json, SpecCase test, Talk talk)
     {
         _index = index;
-        Effects = effects;
-        _feature = feature;
+        _uses = uses;
         _json = json;
+        _test = test;
+        Talk = talk;
     }
 
-    /// <summary>The test's side-effect recorder: hand it to your test doubles.</summary>
-    public Effects Effects { get; }
+    internal Talk Talk { get; }
 
     /// <summary>A guard enforcing contract <paramref name="name"/> ("place_order" or "feature:place_order").</summary>
-    public ContractGuard Contract(string name)
+    /// <param name="name">The contract.</param>
+    /// <param name="directory">
+    /// The directory that the code works in: its files are compared with the spec by their names there
+    /// (default: a new directory of sdd).
+    /// </param>
+    public ContractGuard Contract(string name, string? directory = null)
     {
-        var (spec, id) = _index.ResolveIn(name, "contracts", _feature);
-        return new ContractGuard(_index.Specs[spec].Spec, id, _json);
+        var (spec, id) = Find(name);
+        return new ContractGuard(spec, id, directory, _json, Recorder(spec, id), Talk);
     }
+
+    /// <summary>A guard that uses a command, a server, an event or a file as its user does.</summary>
+    /// <param name="name">The contract.</param>
+    /// <param name="baseUrl">
+    /// A server that the test started: "http://host:port", or "host:port" for gRPC. Without it, sdd starts the
+    /// server as tests/wiring.yaml says.
+    /// </param>
+    /// <param name="directory">
+    /// Where the program works (default: a new directory for each test). For a file, it stands for the project
+    /// directory, "~" and "/".
+    /// </param>
+    /// <param name="environment">Added to the environment of a command; null removes a variable.</param>
+    /// <param name="timeout">The time limit of one use (default: 60 seconds).</param>
+    public InterfaceGuard Interface(
+        string name, string? baseUrl = null, string? directory = null,
+        IReadOnlyDictionary<string, string?>? environment = null, TimeSpan? timeout = null)
+    {
+        var (spec, id) = Find(name);
+        if (spec.Contracts[id].Mode == "call")
+        {
+            throw new SddFailure($"contract `{id}` is a function: use Contract(\"{id}\")");
+        }
+        var options = InterfaceGuard.Options(baseUrl, directory, environment, timeout);
+        return new InterfaceGuard(spec, id, options, _json, Recorder(spec, id), Talk);
+    }
+
+    /// <summary>A service of tests/wiring.yaml: its address, what it answers and what it got.</summary>
+    public Service Service(string name) => new(name, Talk, _json);
+
+    private (Spec, string) Find(string name)
+    {
+        var (index, id) = _index.ResolveIn(name, "contracts", _test.Feature);
+        return (_index.Specs[index].Spec, id);
+    }
+
+    private Action<string?> Recorder(Spec spec, string contract) =>
+        outcome => _uses.TryAdd(new ContractUse(_test.Name, spec.Feature, contract, outcome), true);
 }
+
+/// <summary>One use of a contract by a test (the outcome is null for a function).</summary>
+internal sealed record ContractUse(string Test, string Feature, string Contract, string? Outcome);
 
 public enum OutcomeKind
 {
@@ -84,7 +132,7 @@ public sealed record Outcome(OutcomeKind Kind, string Message = "")
     public static readonly Outcome Passed = new(OutcomeKind.Passed);
 }
 
-/// <summary>Coverage status of one spec item (status: passed | failed | skipped | missing).</summary>
+/// <summary>Coverage status of one spec item (status: passed | failed | skipped | missing | unproven).</summary>
 public sealed record CoverageLine(string Feature, string Item, string Status, string Detail);
 
 /// <summary>The result of a run.</summary>
@@ -115,8 +163,10 @@ public sealed class Runner
     private readonly List<(string Id, Func<Row, object?> F)> _rules = [];
     private readonly List<(string Name, StateFn F)> _states = [];
     private readonly List<(string Name, Func<Action> F)> _performance = [];
-    private readonly List<(string Name, Action<string, Effects> F)> _authorization = [];
+    private readonly List<(string Name, Action<string, SpecContext> F)> _authorization = [];
     private readonly List<(string[] Ids, string Name, Action<SpecContext> F)> _tests = [];
+
+    private readonly AsyncLocal<SpecContext?> _context = new(); // each running test has its own
 
     internal delegate string? StateFn(string machine, StateMachineSpec spec, string source);
 
@@ -191,15 +241,19 @@ public sealed class Runner
     }
 
     /// <summary>
-    /// Bind the authorization matrix for a contract: <c>f(role, effects)</c> calls it as
-    /// <c>role</c> with otherwise valid inputs (and throws if refused). Wire <c>effects</c>
-    /// into your test doubles: a refused call must leave it empty.
+    /// Bind the authorization matrix for a contract: <c>f(role, ctx)</c> uses it as <c>role</c>
+    /// with otherwise valid inputs (and throws if refused). Use the contract through <c>ctx</c>: a
+    /// refused call must have no side effects.
     /// </summary>
-    public Runner Authorization(string contract, Action<string, Effects> f)
+    public Runner Authorization(string contract, Action<string, SpecContext> f)
     {
         _authorization.Add((contract, f));
         return this;
     }
+
+    /// <summary>What a test gets, for the bindings of a rule, which get none.</summary>
+    public SpecContext Context => _context.Value
+        ?? throw new InvalidOperationException("Context: use it inside a binding, when the runner runs");
 
     /// <summary>Register a test that verifies one spec item (e.g. "FR-001").</summary>
     public Runner Test(string id, string name, Action<SpecContext> f) => Test([id], name, f);
@@ -264,7 +318,7 @@ public sealed class Runner
                     cases.Add(new SpecCase(
                         $"{feature}::{ruleId}[{row}]",
                         [new CoverageKey(feature, "rule", ruleId)],
-                        binding is null ? null : () => Checks.RuleRow(spec, ruleId, number, binding, json),
+                        binding is null ? null : _ => Checks.RuleRow(spec, ruleId, number, binding, json),
                         Hints.Missing("Rule", ruleId)));
                 }
             }
@@ -276,7 +330,7 @@ public sealed class Runner
                     cases.Add(new SpecCase(
                         $"{feature}::{machine}[{source}]",
                         [new CoverageKey(feature, "state", machine)],
-                        binding is null ? null : () => Fail(binding(machine, transitions, source)),
+                        binding is null ? null : _ => Fail(binding(machine, transitions, source)),
                         Hints.Missing("StateMachine", machine)));
                 }
             }
@@ -288,14 +342,15 @@ public sealed class Runner
                 cases.Add(new SpecCase(
                     $"{feature}::{contract}[performance]",
                     [new CoverageKey(feature, "performance", contract)],
-                    binding is null || !latency ? null : () => Checks.Performance(contract, budget, binding, runs),
+                    binding is null || !latency ? null : _ => Checks.Performance(contract, budget, binding, runs),
                     latency
                         ? Hints.Missing("Performance", contract)
-                        : "throughput budgets need a load test; only latency is checked here"));
+                        : "throughput budgets need a load test; only latency is checked here")
+                { Alone = true });
             }
             if (spec.Security.Authz.Count > 0)
             {
-                foreach (var contract in spec.Contracts.Keys)
+                foreach (var contract in spec.RoleContracts)
                 {
                     var binding = authz.GetValueOrDefault((specIndex, contract));
                     foreach (var role in spec.Security.Authz.Keys)
@@ -303,7 +358,8 @@ public sealed class Runner
                         cases.Add(new SpecCase(
                             $"{feature}::{contract}[as-{role}]",
                             [new CoverageKey(feature, "authorization", contract)],
-                            binding is null ? null : () => Checks.Authorization(spec, contract, role, binding),
+                            binding is null ? null : ctx => Checks.Authorization(
+                                spec, contract, role, binding, ctx),
                             Hints.Missing("Authorization", contract)));
                     }
                 }
@@ -314,7 +370,7 @@ public sealed class Runner
         {
             var keys = new List<CoverageKey>();
             var requirements = new List<string>();
-            var declared = new List<(string Id, SideEffects? Expected)>();
+            var alone = false;
             int? feature = null;
             foreach (var id in ids)
             {
@@ -330,7 +386,10 @@ public sealed class Runner
                     if (spec.Requirements.ContainsKey(item))
                     {
                         requirements.Add($"{spec.Feature}:{item}");
-                        declared.Add((item, spec.Requirements[item].SideEffects));
+                        var contract = spec.Requirements[item].Contract;
+                        // The program of these does the work, not the test process.
+                        alone |= contract is null
+                            || spec.Contracts[contract].Kind is not ("cli" or "http" or "graphql" or "grpc");
                     }
                 }
                 catch (SddFailure e)
@@ -338,34 +397,22 @@ public sealed class Runner
                     problems.Add($".Test(\"{id}\", \"{name}\"): {e.Message}");
                 }
             }
-            var defaultRequirement = requirements.Count == 1 ? requirements[0] : null;
-            var testFeature = feature;
-            cases.Add(new SpecCase(name, keys, () =>
+            cases.Add(new SpecCase(name, keys, f, null)
             {
-                var effects = new Effects(reference =>
-                {
-                    var (specIndex, id) = index.ResolveIn(reference, "requirements", null);
-                    return (id, index.Specs[specIndex].Spec.Requirements[id].SideEffects);
-                }, defaultRequirement);
-                try
-                {
-                    f(new SpecContext(index, effects, testFeature, json));
-                }
-                catch (Exception e) when (e.GetType().FullName == "NUnit.Framework.SuccessException")
-                {
-                    // Assert.Pass(): the test passed, so its side effects are still checked.
-                    effects.AutoVerify(declared);
-                    throw;
-                }
-                effects.AutoVerify(declared);
-            }, null));
+                Feature = feature,
+                Requirements = requirements,
+                Alone = alone,
+            });
         }
 
         if (problems.Count > 0)
         {
             throw new SddConfigurationException($"invalid spec references:\n  {string.Join("\n  ", problems)}");
         }
-        return new Suite(index, cases, _strict);
+        var root = FindRoot();
+        var specs = _specPaths.Select(p => Path.GetFullPath(p, root)).ToArray();
+        return new Suite(index, cases, _strict, json, context => _context.Value = context,
+            test => new Talk(test.Name, root, specs, test.Requirements, test.Alone));
     }
 
     /// <summary>
@@ -424,51 +471,21 @@ public sealed class Runner
 
     private string LoadIr()
     {
-        var bin = Environment.GetEnvironmentVariable("SDD_BIN") is { Length: > 0 } b ? b : "sdd";
-        var start = new ProcessStartInfo(bin)
-        {
-            WorkingDirectory = FindRoot(),
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false,
-        };
-        start.ArgumentList.Add("export");
-        foreach (var path in _specPaths)
-        {
-            start.ArgumentList.Add(path);
-        }
-        Process process;
-        try
-        {
-            process = Process.Start(start) ?? throw new InvalidOperationException("no process started");
-        }
-        catch (Exception e)
-        {
-            throw new SddConfigurationException(
-                $"cannot run `{bin} export`: {e.Message}. Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN.");
-        }
-        using (process)
-        {
-            var stderr = process.StandardError.ReadToEndAsync();
-            var stdout = process.StandardOutput.ReadToEnd();
-            process.WaitForExit();
-            if (process.ExitCode != 0)
-            {
-                throw new SddConfigurationException(
-                    $"`{bin} export {string.Join(" ", _specPaths)}` failed:\n{stderr.Result.Trim()}");
-            }
-            return stdout;
-        }
+        var (status, stdout, stderr) = SddCli.Run(FindRoot(), "export", _specPaths, "", problem => new SddConfigurationException(
+            $"{problem}. Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN."));
+        return status == 0
+            ? stdout
+            : throw new SddConfigurationException($"`sdd export {string.Join(" ", _specPaths)}` failed:\n{stderr.Trim()}");
     }
 }
 
-/// <summary>(feature, kind, name); kind is requirement | rule | state | performance | authorization.</summary>
+/// <summary>(feature, kind, name); kind is requirement | outcome | rule | state | performance | authorization.</summary>
 public sealed record CoverageKey(string Feature, string Kind, string Name);
 
 /// <summary>One test of a suite: generated from the spec, or registered.</summary>
 public sealed class SpecCase
 {
-    internal SpecCase(string name, List<CoverageKey> covers, Action? body, string? skip)
+    internal SpecCase(string name, List<CoverageKey> covers, Action<SpecContext>? body, string? skip)
     {
         Name = name;
         Covers = covers;
@@ -478,7 +495,16 @@ public sealed class SpecCase
 
     public string Name { get; }
     public IReadOnlyList<CoverageKey> Covers { get; }
-    internal Action? Body { get; }
+    internal Action<SpecContext>? Body { get; }
+
+    /// <summary>The spec of a registered test: its names are looked up there first.</summary>
+    internal int? Feature { get; init; }
+
+    /// <summary>What a registered test shows, as "feature:FR-001".</summary>
+    internal IReadOnlyList<string> Requirements { get; init; } = [];
+
+    /// <summary>If no other test may run beside it: it calls functions, or it measures time.</summary>
+    internal bool Alone { get; init; }
 
     /// <summary>Why the test is skipped when it has no body (a missing binding).</summary>
     public string? SkipReason { get; }
@@ -491,14 +517,24 @@ public sealed class Suite
 {
     private readonly Index _index;
     private readonly bool _strict;
+    private readonly JsonSerializerOptions _json;
+    private readonly Action<SpecContext?> _running;
+    private readonly Func<SpecCase, Talk> _talk;
+    private readonly ConcurrentDictionary<ContractUse, bool> _uses = new();
+    private readonly ConcurrentDictionary<(string Test, string Requirement), string?> _shown = new(); // why not, or null
     private readonly object _lock = new();
     private readonly SortedDictionary<string, Outcome> _outcomes = new(StringComparer.Ordinal);
 
-    internal Suite(Index index, List<SpecCase> cases, bool strict)
+    internal Suite(
+        Index index, List<SpecCase> cases, bool strict, JsonSerializerOptions json,
+        Action<SpecContext?> running, Func<SpecCase, Talk> talk)
     {
         _index = index;
         Cases = cases;
         _strict = strict;
+        _json = json;
+        _running = running;
+        _talk = talk;
     }
 
     public IReadOnlyList<SpecCase> Cases { get; }
@@ -509,43 +545,78 @@ public sealed class Suite
     /// <summary>Run one test and record its outcome. The exception is the failure, if any.</summary>
     public (Outcome Outcome, Exception? Error) Run(SpecCase test)
     {
-        Outcome outcome;
-        Exception? error = null;
-        if (test.Body is null)
-        {
-            outcome = new Outcome(OutcomeKind.Skipped, test.SkipReason ?? "");
-        }
-        else
-        {
-            try
-            {
-                test.Body();
-                outcome = Outcome.Passed;
-            }
-            catch (Exception e)
-            {
-                var name = e.GetType().FullName ?? "";
-                if (name is "NUnit.Framework.IgnoreException" or "NUnit.Framework.InconclusiveException")
-                {
-                    outcome = new Outcome(OutcomeKind.Skipped, e.Message);
-                }
-                else if (name == "NUnit.Framework.SuccessException")
-                {
-                    outcome = Outcome.Passed;
-                }
-                else
-                {
-                    outcome = new Outcome(OutcomeKind.Failed, e is SddFailure ? e.Message : ErrorCodes.Describe(e));
-                }
-                error = e;
-            }
-        }
+        var (outcome, error) = test.Body is null
+            ? (new Outcome(OutcomeKind.Skipped, test.SkipReason ?? ""), null)
+            : Try(test, test.Body);
         lock (_lock)
         {
             _outcomes[test.Name] = outcome;
             Ran++;
         }
         return (outcome, error);
+    }
+
+    /// <summary>Run the body, then ask sdd what it saw.</summary>
+    private (Outcome, Exception?) Try(SpecCase test, Action<SpecContext> body)
+    {
+        var talk = _talk(test);
+        talk.Enter();
+        var context = new SpecContext(_index, _uses, _json, test, talk);
+        _running(context);
+        try
+        {
+            Exception? error = null;
+            try
+            {
+                body(context);
+            }
+            catch (Exception e)
+            {
+                error = e;
+            }
+            var (outcome, problem) = (OutcomeOf(error), Finish(test, talk));
+            // A test that failed keeps its own message.
+            return outcome.Kind == OutcomeKind.Passed && problem is not null
+                ? (new Outcome(OutcomeKind.Failed, problem.Message), problem)
+                : (outcome, error);
+        }
+        finally
+        {
+            _running(null);
+            talk.Leave();
+        }
+    }
+
+    private static Outcome OutcomeOf(Exception? error) => error?.GetType().FullName switch
+    {
+        null or "NUnit.Framework.SuccessException" => Outcome.Passed,
+        "NUnit.Framework.IgnoreException" or "NUnit.Framework.InconclusiveException" =>
+            new Outcome(OutcomeKind.Skipped, error.Message),
+        _ => new Outcome(OutcomeKind.Failed, error is SddFailure ? error.Message : ErrorCodes.Describe(error)),
+    };
+
+    /// <summary>Keep what the test proved, and give the problems that sdd found.</summary>
+    private SddFailure? Finish(SpecCase test, Talk talk)
+    {
+        JsonObject? found;
+        try
+        {
+            found = talk.Finish();
+        }
+        catch (SddFailure problem)
+        {
+            return problem;
+        }
+        foreach (var requirement in IrDocument.Strings(found?["proven"]))
+        {
+            _shown[(test.Name, requirement)] = null;
+        }
+        foreach (var (requirement, why) in IrDocument.Map(found?["unproven"], IrDocument.Str))
+        {
+            _shown[(test.Name, requirement)] = why;
+        }
+        var problems = IrDocument.Strings(found?["problems"]).Concat(talk.Unseen()).ToList();
+        return problems.Count == 0 ? null : new SddFailure(string.Join("\n", problems));
     }
 
     /// <summary>
@@ -573,6 +644,45 @@ public sealed class Suite
         return report;
     }
 
+    /// <summary>The contract of a requirement when none of its passing tests used it, else null.</summary>
+    private string? UnusedContract(SortedDictionary<string, Outcome> outcomes, CoverageKey key)
+    {
+        if (key.Kind != "requirement")
+        {
+            return null;
+        }
+        var contract = _index.Specs.First(e => e.Spec.Feature == key.Feature).Spec.Requirements[key.Name].Contract;
+        var used = Cases
+            .Where(c => c.Covers.Contains(key) && outcomes.GetValueOrDefault(c.Name)?.Kind == OutcomeKind.Passed)
+            .Any(c => _uses.Keys.Any(u =>
+                u.Test == c.Name && u.Feature == key.Feature && u.Contract == contract));
+        return used ? null : contract;
+    }
+
+    /// <summary>Why nobody knows that the declared side effects are the real ones, else null.</summary>
+    private string? WhyUnproven(SortedDictionary<string, Outcome> outcomes, CoverageKey key)
+    {
+        if (key.Kind != "requirement"
+            || !_index.Specs.First(e => e.Spec.Feature == key.Feature).Spec.Requirements[key.Name].DeclaresSideEffects)
+        {
+            return null;
+        }
+        var why = "no passing test of it used a contract";
+        foreach (var test in Cases.Where(c =>
+                     c.Covers.Contains(key) && outcomes.GetValueOrDefault(c.Name)?.Kind == OutcomeKind.Passed))
+        {
+            if (_shown.TryGetValue((test.Name, $"{key.Feature}:{key.Name}"), out var told))
+            {
+                if (told is null)
+                {
+                    return null;
+                }
+                why = told;
+            }
+        }
+        return $"its side effects are not proven: {Talk.NotSeen() ?? why}";
+    }
+
     private List<CoverageLine> Coverage(SortedDictionary<string, Outcome> outcomes)
     {
         var lines = new List<CoverageLine>();
@@ -580,12 +690,21 @@ public sealed class Suite
         {
             var results = Cases.Where(c => c.Covers.Contains(key))
                 .Select(c => outcomes.GetValueOrDefault(c.Name))
+                .Concat(_uses.Keys
+                    .Where(u => key == new CoverageKey(u.Feature, "outcome", $"{u.Contract}.{u.Outcome}"))
+                    .Select(u => outcomes.GetValueOrDefault(u.Test))
+                    .Where(o => o?.Kind == OutcomeKind.Passed))
                 .OfType<Outcome>()
                 .ToList();
+            var unused = UnusedContract(outcomes, key);
+            var unproven = WhyUnproven(outcomes, key);
             var failed = results.Count(o => o.Kind == OutcomeKind.Failed);
             var passed = results.Count(o => o.Kind == OutcomeKind.Passed);
             var (status, detail) =
                 failed > 0 ? ("failed", $"{failed} failing test(s)")
+                : passed > 0 && unused is not null
+                    ? ("unproven", $"no passing test of it used `{unused}` through sdd")
+                : passed > 0 && unproven is not null ? ("unproven", unproven)
                 : passed > 0 ? ("passed", $"{results.Count} test(s)")
                 : results.FirstOrDefault() is { Kind: OutcomeKind.Skipped } skipped ? ("skipped", skipped.Message)
                 : ("missing", Hints.For(key));
@@ -628,6 +747,7 @@ internal static class Hints
     public static string For(CoverageKey key) => key.Kind switch
     {
         "requirement" => $"no test registered with .Test(\"{key.Name}\", ...)",
+        "outcome" => "no passing test saw it",
         "rule" => Missing("Rule", key.Name),
         "state" => Missing("StateMachine", key.Name),
         "authorization" => Missing("Authorization", key.Name),
@@ -701,6 +821,13 @@ internal sealed class Index(List<SpecEntry> specs)
             {
                 yield return new CoverageKey(f, "requirement", k);
             }
+            foreach (var (k, contract) in spec.Contracts)
+            {
+                foreach (var outcome in contract.Outcomes)
+                {
+                    yield return new CoverageKey(f, "outcome", $"{k}.{outcome}");
+                }
+            }
             foreach (var k in spec.Rules.Keys)
             {
                 yield return new CoverageKey(f, "rule", k);
@@ -715,7 +842,7 @@ internal sealed class Index(List<SpecEntry> specs)
             }
             if (spec.Security.Authz.Count > 0)
             {
-                foreach (var k in spec.Contracts.Keys)
+                foreach (var k in spec.RoleContracts)
                 {
                     yield return new CoverageKey(f, "authorization", k);
                 }
@@ -729,6 +856,7 @@ internal sealed class Index(List<SpecEntry> specs)
         return key.Kind switch
         {
             "requirement" => $"{key.Name} {spec.Requirements[key.Name].Title}",
+            "outcome" when key.Name.Split('.', 2) is [var contract, var outcome] => $"outcome {outcome} of `{contract}`",
             "rule" => $"{key.Name} {spec.Rules[key.Name].Title}",
             "state" => $"state machine `{key.Name}`",
             "authorization" => $"authorization for `{key.Name}`",
@@ -890,15 +1018,14 @@ internal static class Checks
         }
     }
 
-    public static void Authorization(Spec spec, string contract, string role, Action<string, Effects> f)
+    public static void Authorization(Spec spec, string contract, string role, Action<string, SpecContext> f, SpecContext ctx)
     {
         var allowed = spec.Security.Authz[role].Contains(contract);
         var denied = spec.Security.DeniedError;
         var denial = denied is null ? "an error" : $"{denied} ({spec.Errors[denied].Code})";
-        var effects = new Effects();
         try
         {
-            f(role, effects);
+            f(role, ctx);
         }
         catch (Exception error) when (error is not SddFailure)
         {
@@ -914,11 +1041,11 @@ internal static class Checks
             {
                 throw new SddFailure($"role `{role}` may call `{contract}`, but was denied");
             }
-            var problems = Effects.Compare(new SideEffects(), effects.Recorded);
-            if (problems.Count > 0)
+            ctx.Talk.Denied = true;
+            if (Talk.NotSeen() is null && !ctx.Talk.Looked)
             {
                 throw new SddFailure(
-                    $"role `{role}` was refused `{contract}`, but the refused call had side effects:\n  - {string.Join("\n  - ", problems)}");
+                    $"nobody saw what the refused call of `{contract}` did: the binding must use the contract through its ctx");
             }
             return;
         }

@@ -68,10 +68,6 @@ module Sdd
       value.is_a?(Float) && value == value.floor ? value.to_i.to_s : value.to_s
     end
 
-    def check_authorization(spec, contract, role, binding)
-      AuthorizationCheck.new(spec, contract, role).run(binding)
-    end
-
     # One decision-table row of a business rule.
     class RuleRowCheck
       def initialize(spec, rule_id, row_number)
@@ -179,23 +175,23 @@ module Sdd
 
     # One cell of the authorization matrix: a contract called as a role.
     class AuthorizationCheck
-      def initialize(spec, contract, role)
+      def initialize(spec, contract, role, talk)
         @spec = spec
         @contract = contract
         @role = role
+        @talk = talk
         @allowed = spec["security"]["authz"][role].include?(contract)
         @denied = spec["security"]["denied_error"]
         @denial = @denied ? "#{@denied} (#{spec['errors'][@denied]['code']})" : "an error"
       end
 
-      def run(binding)
-        effects = Effects.new
+      def run(binding, context)
         begin
-          binding.arity == 1 ? binding.call(@role) : binding.call(@role, effects)
+          call(binding, context)
         rescue Failure
           raise
         rescue StandardError => e
-          return check_refusal(e, effects)
+          return check_refusal(e)
         end
         return if @allowed
 
@@ -204,14 +200,19 @@ module Sdd
 
       private
 
-      def check_refusal(error, effects)
+      def call(binding, context)
+        result = binding.arity == 1 ? binding.call(@role) : binding.call(@role, context)
+        raise result.exception if result.is_a?(Answer) && result.exception
+      end
+
+      def check_refusal(error)
         check_denial(error)
         Checks.fail!("role `#{@role}` may call `#{@contract}`, but was denied") if @allowed
-        problems = Effects.compare({}, effects)
-        return if problems.empty?
+        @talk.denied
+        return if Session.unseen || @talk.used?(@spec["feature"], @contract)
 
-        Checks.fail!("role `#{@role}` was refused `#{@contract}`, but the refused call had side effects:\n  - " \
-                     "#{problems.join("\n  - ")}")
+        Checks.fail!("nobody saw what the refused call of `#{@contract}` did: the binding must use the contract " \
+                     "through its ctx")
       end
 
       # Fail unless `error` is the spec's denial error (any error if it declares none).

@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
+import site
 import textwrap
 
 import pytest
-from conftest import EXAMPLE_PROJECT
 
 SPEC = """
 feature: calc
@@ -19,9 +17,9 @@ requirements:
     description: Adds two integers.
     contract: add
     scenarios: [{given: 1 and 2, when: they are added, then: the result is 3}]
-    side_effects: {events: [Added]}
 contracts:
   add:
+    kind: function
     target: calc_impl:add
     description: Adds two integers.
     input:
@@ -63,13 +61,11 @@ class CalcError(Exception):
         super().__init__(code)
         self.code = code
 
-def add(a, b, events=None, role="user"):
+def add(a, b, role="user"):
     if role != "user":
         raise CalcError("FORBIDDEN")
     if a >= 1000 or b >= 1000:
         raise CalcError("TOO_BIG")
-    if events is not None:
-        events.event("Added")
     return a + b
 
 def sign(n):
@@ -108,8 +104,8 @@ def add_timing():
     return lambda: calc_impl.add(1, 2)
 
 @authorization("add")
-def add_as(role, effects):
-    calc_impl.add(1, 2, events=effects, role=role)
+def add_as(role):
+    calc_impl.add(1, 2, role=role)
 """
 
 TESTS = """
@@ -117,10 +113,9 @@ import pytest
 import calc_impl
 
 @pytest.mark.spec("FR-001")
-def test_add(sdd_contract, sdd_effects):
-    add = sdd_contract("add", lambda a, b: calc_impl.add(a, b, events=sdd_effects))
+def test_add(sdd_contract):
+    add = sdd_contract("add", calc_impl.add)
     assert add({"a": 1, "b": 2}) == 3
-    sdd_effects.verify()
 """
 
 GENERATED = 11  # add[schema|target|performance|as-user|as-guest], BR-001[1-4], door[closed|open]
@@ -212,18 +207,6 @@ def test_forbidden_transition_accepted_fails(pytester):
     result.stdout.fnmatch_lines(["*closed -> closed is forbidden but was accepted*"])
 
 
-def test_undeclared_side_effect_fails(pytester):
-    make_project(
-        pytester,
-        tests=TESTS.replace(
-            "sdd_effects.verify()", 'sdd_effects.event("Oops")\n    sdd_effects.verify()'
-        ),
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=GENERATED, failed=1)
-    result.stdout.fnmatch_lines(["*undeclared event `Oops`*"])
-
-
 def test_contract_input_is_validated(pytester):
     make_project(pytester, tests=TESTS.replace('{"a": 1, "b": 2}', '{"a": 1, "b": "2"}'))
     result = pytester.runpytest()
@@ -255,31 +238,6 @@ def test_denial_with_the_wrong_error_fails(pytester):
     result.stdout.fnmatch_lines(["*calling `add` as `guest` raised*which is not a denial*"])
 
 
-def test_refused_call_with_side_effects_fails(pytester):
-    audit_first = 'def add(a, b, events=None, role="user"):\n    if events is not None:\n        events.event("Audit")\n'
-    make_project(
-        pytester, impl=IMPL.replace('def add(a, b, events=None, role="user"):\n', audit_first)
-    )
-    result = pytester.runpytest()
-    result.stdout.fnmatch_lines(
-        [
-            "*role `guest` was refused `add`, but the refused call had side effects:*",
-            "*undeclared event `Audit`*",
-        ]
-    )
-
-
-def test_authorization_binding_without_effects_still_works(pytester):
-    make_project(
-        pytester,
-        bindings=BINDINGS.replace("def add_as(role, effects):", "def add_as(role):").replace(
-            "events=effects, ", ""
-        ),
-    )
-    result = pytester.runpytest("--sdd-strict")
-    result.assert_outcomes(passed=1 + GENERATED)
-
-
 def test_bad_target_fails(pytester):
     make_project(pytester, spec=SPEC.replace("calc_impl:add", "calc_impl:plus"))
     result = pytester.runpytest()
@@ -292,81 +250,13 @@ def test_invalid_spec_is_a_usage_error(pytester):
     assert result.ret == pytest.ExitCode.USAGE_ERROR
 
 
-def test_example_project_passes_in_strict_mode():
-    result = subprocess.run(
-        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q"],
-        cwd=EXAMPLE_PROJECT,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "order-placement: 12/12 spec items covered" in result.stdout
-
-
-# --- automatic side-effect check ---------------------------------------------------------
-
-
-def test_test_that_does_not_verify_is_verified_automatically(pytester):
-    make_project(pytester, tests=TESTS.replace("    sdd_effects.verify()\n", ""))
-    result = pytester.runpytest("--sdd-strict")
-    result.assert_outcomes(passed=1 + GENERATED)
-
-
-def test_automatic_check_reports_wrong_effects(pytester):
-    make_project(
-        pytester,
-        tests=TESTS.replace("    sdd_effects.verify()\n", '    sdd_effects.event("Added")\n'),
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=GENERATED, failed=1)
-    result.stdout.fnmatch_lines(
-        [
-            "*side effects do not match FR-001 (checked after the test, which did not call "
-            "verify() or assert_none()):*",
-            "*event `Added`: expected 1, emitted 2*",
-        ]
-    )
-
-
-def test_test_without_the_effects_fixture_is_checked_against_nothing(pytester):
-    tests = """
-import pytest
-import calc_impl
-
-@pytest.mark.spec("FR-001")
-def test_add():
-    assert calc_impl.add(1, 2) == 3
-"""
-    make_project(pytester, tests=tests)
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=GENERATED, failed=1)
-    result.stdout.fnmatch_lines(
-        [
-            "*side effects do not match FR-001 (checked after the test, which did not use "
-            "the sdd_effects fixture):*",
-            "*expected event `Added`, not emitted*",
-        ]
-    )
-
-
-def test_assert_none_replaces_the_automatic_check(pytester):
-    tests = """
-import pytest
-
-@pytest.mark.spec("FR-001")
-def test_add_refused(sdd_effects):
-    sdd_effects.assert_none()
-"""
-    make_project(pytester, tests=tests)
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=1 + GENERATED)
-
-
-def test_failing_test_keeps_its_own_failure(pytester):
-    make_project(
-        pytester, tests=TESTS.replace("    sdd_effects.verify()\n", "    assert False, 'own'\n")
-    )
-    result = pytester.runpytest()
-    result.assert_outcomes(passed=GENERATED, failed=1)
-    result.stdout.fnmatch_lines(["*AssertionError: own*"])
-    result.stdout.no_fnmatch_line("*checked after the test*")
+def test_the_workers_of_xdist_report_together(pytester, monkeypatch):
+    pytest.importorskip("xdist")
+    monkeypatch.setenv("PYTHONUSERBASE", site.getuserbase())  # pytester changes HOME
+    make_project(pytester)
+    result = pytester.runpytest_subprocess("--sdd-unseen", "--sdd-strict", "-n", "2")
+    result.stdout.fnmatch_lines(["calc: 5/5 spec items covered"])
+    assert result.ret == 0
+    some = pytester.runpytest_subprocess("--sdd-unseen", "--sdd-strict", "-n", "2", "-k", "BR-001")
+    some.stdout.fnmatch_lines(["*sdd_strict not enforced*"])
+    assert some.ret == 0

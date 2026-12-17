@@ -1,12 +1,13 @@
 // Contract guard: validates inputs, outputs and errors against a spec contract.
 
 #include <algorithm>
+#include <filesystem>
 #include <valijson/adapters/nlohmann_json_adapter.hpp>
 #include <valijson/schema.hpp>
 #include <valijson/schema_parser.hpp>
 #include <valijson/validator.hpp>
 
-#include "sdd/sdd.hpp"
+#include "session.hpp"
 
 namespace sdd {
 
@@ -67,13 +68,32 @@ void validate(const json& schema, const json& instance, const std::string& what)
   throw Failure(what + " violates its schema:\n  - " + join(problems, "\n  - "));
 }
 
-ContractGuard::ContractGuard(std::shared_ptr<const ir::Spec> spec, const std::string& name)
-    : spec_(std::move(spec)), contract_(spec_->contract(name)) {
+ContractGuard::ContractGuard(std::shared_ptr<const ir::Spec> spec, const std::string& name,
+                             std::shared_ptr<detail::Talk> talk)
+    : spec_(std::move(spec)), contract_(spec_->contract(name)), talk_(std::move(talk)) {
   if (!contract_) throw Failure("unknown contract `" + name + "` in " + spec_->feature);
+  if (contract_->mode != "call") {
+    throw Failure("contract `" + name + "` is a " + contract_->kind +
+                  " interface, not a function: use interface(" + json(name).dump() + ")");
+  }
 }
 
-void ContractGuard::check_input(const json& input) const {
+ContractGuard& ContractGuard::directory(const std::string& path) {
+  options_["directory"] = std::filesystem::absolute(path).string();
+  return *this;
+}
+
+void ContractGuard::begin(const json& input) const {
   validate(contract_->input, input, contract_->name + " input");
+  talk_->use(spec_->feature, contract_->name, "");
+  talk_->ask("begin",
+             {{"contract", spec_->feature + ":" + contract_->name}, {"options", options_}});
+}
+
+void ContractGuard::end(bool failed) const {
+  talk_->ask("end", {{"contract", spec_->feature + ":" + contract_->name},
+                     {"options", options_},
+                     {"failed", failed}});
 }
 
 void ContractGuard::check_output(const json& output) const {
@@ -96,8 +116,8 @@ std::string ContractGuard::declared(const Error& error) const {
 
 void ContractGuard::fail_with(const Error& error) const {
   std::string id = declared(error);
-  throw Failure("`" + contract_->name + "` failed with " + id + " (" + error.code +
-                "): " + detail::describe(error));
+  throw CodedError(error.code, "`" + contract_->name + "` failed with " + id + " (" + error.code +
+                                   "): " + detail::describe(error));
 }
 
 const ir::ErrorDef& ContractGuard::expected_error(const std::string& error_id) const {

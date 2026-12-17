@@ -10,7 +10,7 @@ import (
 )
 
 // IRVersion is the version of the `sdd export` document this runtime reads.
-const IRVersion = 2
+const IRVersion = 4
 
 // Map is a JSON object that keeps the order of its keys.
 type Map[V any] struct {
@@ -94,34 +94,21 @@ type Spec struct {
 
 // Requirement is a functional requirement.
 type Requirement struct {
-	Title       string       `json:"title"`
-	SideEffects *SideEffects `json:"side_effects"`
+	Title    string `json:"title"`
+	Contract string `json:"contract"`
+	// SideEffects is nil when the requirement says nothing about them. sdd compares them.
+	SideEffects *json.RawMessage `json:"side_effects"`
 }
 
-// SideEffects is what a requirement declares it changes.
-type SideEffects struct {
-	DB               Map[any]       `json:"db"`
-	Events           []EventEffect  `json:"events"`
-	ExternalCalls    []ExternalCall `json:"external_calls"`
-	CacheSet         []string       `json:"cache_set"`
-	CacheInvalidated []string       `json:"cache_invalidated"`
-}
-
-// EventEffect is an event that must be emitted Count times (nil Count: at least once).
-type EventEffect struct {
-	Name  string `json:"name"`
-	Count *int   `json:"count"`
-}
-
-// ExternalCall is a call to another service, made Count times (nil Count: at least once).
-type ExternalCall struct {
-	Service   string `json:"service"`
-	Operation string `json:"operation"`
-	Count     *int   `json:"count"`
-}
-
-// ContractSpec is a contract's schemas and declared errors.
+// ContractSpec is what a runtime needs of a contract, whatever its kind.
 type ContractSpec struct {
+	Kind string `json:"kind"`
+	// Mode is how a test uses it: call (a function), exchange or deliver (an interface).
+	Mode string `json:"mode"`
+	// Outcomes are the results of an interface that tests must see.
+	Outcomes []string `json:"outcomes"`
+	// Roles says if the authorization matrix applies to it.
+	Roles  bool            `json:"roles"`
 	Input  json.RawMessage `json:"input"`
 	Output json.RawMessage `json:"output"`
 	Raises []string        `json:"raises"`

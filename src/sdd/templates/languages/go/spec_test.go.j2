@@ -1,9 +1,11 @@
 // Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-// `go test -v ./...` runs them. Rules for writing them: `sdd guide`.
+// `go test ./...` runs them: sdd sees what the code does outside the program, and compares
+// that with the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
 package {{ package }}_test
 
 import (
 	"fmt"
+	"os"
 	"testing"
 
 	"sdd.local/sdd"
@@ -11,17 +13,12 @@ import (
 	"{{ kebab }}/greeting"
 )
 
-// fakeEvents is a test double that reports to the sdd effects recorder.
-type fakeEvents struct{ effects *sdd.Effects }
-
-func (f fakeEvents) Publish(name string) { f.effects.Event(name) }
-
 func greetAPersonByName(ctx *sdd.Context) error {
-	events := fakeEvents{ctx.Effects()}
-	request := greeting.GreetRequest{Name: "Ada"}
+	directory := ctx.T().TempDir()
+	greet := ctx.Contract("greet").In(directory)
 
-	got, err := sdd.Call(ctx.Contract("greet"), request,
-		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, events) })
+	got, err := sdd.Call(greet, greeting.GreetRequest{Name: "Ada"},
+		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, directory) })
 	if err != nil {
 		return err
 	}
@@ -29,31 +26,33 @@ func greetAPersonByName(ctx *sdd.Context) error {
 	if got.Message != "Hello, Ada!" {
 		return fmt.Errorf("message: expected %q, got %q", "Hello, Ada!", got.Message)
 	}
-	return ctx.Effects().Verify()
+	return nil
 }
 
 func aBlankNameIsRejected(ctx *sdd.Context) error {
-	events := fakeEvents{ctx.Effects()}
-	request := greeting.GreetRequest{Name: "   "}
+	directory := ctx.T().TempDir()
+	greet := ctx.Contract("greet").In(directory)
 
-	err := sdd.ExpectError(ctx.Contract("greet"), "ERR-001", request,
-		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, events) })
+	return sdd.ExpectError(greet, "ERR-001", greeting.GreetRequest{Name: "   "},
+		func(r greeting.GreetRequest) (greeting.Greeting, error) { return greeting.Greet(r, directory) })
+}
+
+// Bindings: how the tests generated from the spec call the code.
+func blankNames(row *sdd.Row) (any, error) {
+	directory, err := os.MkdirTemp("", "greeting")
 	if err != nil {
-		return err
+		return nil, err
 	}
-
-	return ctx.Effects().Verify()
+	defer os.RemoveAll(directory)
+	got, err := greeting.Greet(greeting.GreetRequest{Name: row.String("name")}, directory)
+	return map[string]any{"message": got.Message}, err
 }
 
 func TestSpec(t *testing.T) {
 	sdd.New().
 		Specs("spec").
 		Strict(true).
-		// Bindings: how the tests generated from the spec call the code.
-		Rule("BR-001", func(row *sdd.Row) (any, error) {
-			g, err := greeting.Greet(greeting.GreetRequest{Name: row.String("name")}, nil)
-			return map[string]any{"message": g.Message}, err
-		}).
+		Rule("BR-001", blankNames).
 		// Requirement tests.
 		Test("FR-001", "greet_a_person_by_name", greetAPersonByName).
 		Test("FR-002", "a_blank_name_is_rejected", aBlankNameIsRejected).

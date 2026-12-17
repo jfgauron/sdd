@@ -1,0 +1,14 @@
+# How the tests reach what the service uses. See docs/testing.md.
+services:
+  orders-db:
+    real: sqlite
+    path: orders.db
+  inventory:
+    fake: http
+    env: INVENTORY_URL
+    operations:
+      reserve: { request: "POST /stock/{sku}/reservations", answer: { status: 201 } }
+      release: { request: "DELETE /stock/{sku}/reservations", answer: { status: 204 } }
+  redis:
+    real: redis
+    env: REDIS_URL

@@ -13,7 +13,7 @@
 //			}).
 //			StateMachine("order", orderLifecycle{}).
 //			Performance("place_order", func() func() { svc := setup(); return func() { svc.PlaceOrder(...) } }).
-//			Authorization("place_order", func(role string, effects *sdd.Effects) error { return placeAs(role, effects) }).
+//			Authorization("place_order", func(role string, ctx *sdd.Context) error { return placeAs(role, ctx) }).
 //			Test("FR-001", "place_order_for_in_stock_items", placeOrderForInStockItems).
 //			Run(t)
 //	}
@@ -28,7 +28,7 @@ import (
 	"fmt"
 )
 
-// Failure is a spec violation found by a guard, a generated test or the effects recorder.
+// Failure is a spec violation found by a guard, a generated test or `sdd test`.
 type Failure struct{ Message string }
 
 func (f *Failure) Error() string { return f.Message }

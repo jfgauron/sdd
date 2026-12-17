@@ -27,13 +27,9 @@ OWNER="$(id -u):$(id -g)"
 echo "== generating a $LANGUAGE project"
 "$SDD_DIR/scripts/new-project.sh" "$WORK/demo" --language "$LANGUAGE" >/dev/null
 DEVCONTAINER="$WORK/demo/.devcontainer"
-if [[ -f "$DEVCONTAINER/Dockerfile" ]]; then
-  IMAGE="sdd-check-$LANGUAGE"
-  echo "== building its devcontainer image ($IMAGE)"
-  docker build -q -t "$IMAGE" "$DEVCONTAINER" >/dev/null
-else
-  IMAGE="$(sed -n 's/.*"image": "\(.*\)".*/\1/p' "$DEVCONTAINER/devcontainer.json")"
-fi
+IMAGE="sdd-check-$LANGUAGE"
+echo "== building its devcontainer image ($IMAGE)"
+docker build -q -t "$IMAGE" "$DEVCONTAINER" >/dev/null
 POST_CREATE="$(sed -n 's/.*"postCreateCommand": "\(.*\)",*$/\1/p' "$DEVCONTAINER/devcontainer.json")"
 TEST_COMMAND="$(sed -n 's/^Next: .* run `\(.*\)`\.$/\1/p' <<<"$("$SDD_DIR/scripts/new-project.sh" "$WORK/probe" --language "$LANGUAGE")")"
 

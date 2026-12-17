@@ -1,4 +1,4 @@
-// C++ runtime for sdd specs: generated tests, effects recorder, contract guard, coverage.
+// C++ runtime for sdd specs: generated tests, contract and interface guards, coverage.
 //
 // Specs are written in YAML and validated by the `sdd` CLI; this library reads them
 // (through `sdd export`) and turns them into GoogleTest tests. The test program's
@@ -7,7 +7,6 @@
 //     SDD_TEST("FR-001", place_order_for_in_stock_items) {
 //       auto order = ctx.contract("place_order").call(request, place_order_checked);
 //       EXPECT_EQ(order.status, "placed");
-//       ctx.effects().verify();
 //     }
 //
 //     int main(int argc, char** argv) {
@@ -17,8 +16,13 @@
 //           .rule("BR-001", [](const sdd::Row& row) -> sdd::Result<sdd::json> { ... })
 //           .state_machine("order", OrderLifecycle{})
 //           .performance("place_order", [] { return [] { ... }; })
-//           .authorization("place_order", [](const std::string& role, sdd::Effects& fx) { ... })
+//           .authorization("place_order",
+//                          [](const std::string& role, sdd::TestContext& ctx) { ... })
 //           .run(argc, argv);
+//     }
+//
+// `sdd test` runs the program, sees what the code does outside it, and compares that with
+// the `side_effects` of the requirements.
 //     }
 //
 // Errors are matched to the spec's error catalog by code: return `sdd::error("CART_EMPTY")`
@@ -28,6 +32,7 @@
 #include <gtest/gtest.h>
 
 #include <any>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -44,8 +49,7 @@
 namespace sdd {
 
 using json = nlohmann::json;
-
-/// A spec violation found by a guard or the effects recorder. Thrown; fails the test.
+/// A spec violation found by a guard or by `sdd test`. Thrown; fails the test.
 class Failure : public std::runtime_error {
  public:
   using std::runtime_error::runtime_error;
@@ -152,6 +156,9 @@ auto invoke_result(F&& f, Args&&... args) {
 }
 
 std::string describe(const Error& error);
+
+/// What one test says to `sdd test` (see src/session.hpp).
+class Talk;
 }  // namespace detail
 
 // --- spec document ("IR", produced by `sdd export`) ------------------------------------
@@ -159,37 +166,21 @@ std::string describe(const Error& error);
 namespace ir {
 using ordered = nlohmann::ordered_json;
 
-/// How many times an event or call must happen: a number, or nullopt for "at least once"
-/// (the spec's `any`).
-using Count = std::optional<std::int64_t>;
-
-struct EventEffect {
-  std::string name;
-  Count count = 1;
-};
-
-struct ExternalCall {
-  std::string service;
-  std::string operation;
-  Count count = 1;
-};
-
-struct SideEffects {
-  std::vector<std::pair<std::string, json>> db;
-  std::vector<EventEffect> events;
-  std::vector<ExternalCall> external_calls;
-  std::vector<std::string> cache_set;
-  std::vector<std::string> cache_invalidated;
-};
-
 struct Requirement {
   std::string id;
   std::string title;
-  std::optional<SideEffects> side_effects;
+  std::string contract;
+  bool side_effects = false;  ///< Whether it declares them: only `sdd test` compares them.
 };
 
 struct Contract {
   std::string name;
+  std::string kind;
+  /// How a test uses it: call (a function), exchange or deliver (an interface).
+  std::string mode;
+  /// The results of an interface that tests must see.
+  std::vector<std::string> outcomes;
+  bool roles = false;  ///< Whether the authorization matrix applies to it.
   json input;
   std::optional<json> output;
   std::vector<std::string> raises;
@@ -245,67 +236,11 @@ struct Spec {
   bool error_matches(const std::string& error_id, const std::string& code) const;
 };
 
-constexpr int IR_VERSION = 2;
+constexpr int IR_VERSION = 4;
 
 /// Parse the document printed by `sdd export` (throws ConfigError).
 std::vector<std::shared_ptr<const Spec>> parse(const std::string& text);
 }  // namespace ir
-
-// --- effects ----------------------------------------------------------------------------
-
-/// A change to a table/collection: a row delta (+1) or a word ("updated").
-using DbChange = std::variant<std::int64_t, std::string>;
-
-/// Everything recorded so far.
-struct Recorded {
-  std::vector<std::pair<std::string, DbChange>> db;
-  std::vector<std::string> events;
-  std::vector<std::pair<std::string, std::string>> calls;
-  std::vector<std::string> cache_writes;
-  std::vector<std::string> cache_invalidations;
-};
-
-/// Problems found comparing a recording with declared side effects (empty if they match).
-std::vector<std::string> compare(const ir::SideEffects& expected, const Recorded& recorded);
-
-/// Records a test's side effects. Copies share the same recording, so hand one copy to
-/// each test double: `effects.db("orders", 1)`, `effects.event("OrderPlaced")`, ...
-class Effects {
- public:
-  using Resolver =
-      std::function<std::pair<std::string, std::optional<ir::SideEffects>>(const std::string&)>;
-
-  Effects();
-  Effects(Resolver resolver, std::optional<std::string> default_requirement);
-
-  void db(const std::string& table, std::int64_t rows) const;
-  void db(const std::string& table, const std::string& word) const;
-  void db(const std::string& table, const char* word) const { db(table, std::string(word)); }
-  void event(const std::string& name) const;
-  void call(const std::string& service, const std::string& operation) const;
-  void cache_set(const std::string& key) const;
-  void cache_invalidated(const std::string& key) const;
-
-  /// Forget everything recorded so far (call it after a test's setup).
-  void clear() const;
-  Recorded recorded() const;
-  bool is_empty() const;
-  /// Throw a Failure if anything at all was recorded (e.g. at the end of a failure path).
-  void assert_none() const;
-  /// Check the recording against the side effects of the requirement the test is
-  /// registered for: everything declared happened, as many times as declared, and nothing
-  /// undeclared happened.
-  void verify() const;
-  void verify_for(const std::string& requirement) const;
-  /// Whether verify(), verify_for() or assert_none() was called (clear() keeps it). A
-  /// requirement test that calls none of them is verified automatically when it ends.
-  bool verified() const;
-
- private:
-  void mark_verified() const;
-  struct State;
-  std::shared_ptr<State> state_;
-};
 
 // --- contract guard ---------------------------------------------------------------------
 
@@ -315,16 +250,18 @@ void validate(const json& schema, const json& instance, const std::string& what)
 /// Calls an implementation and enforces its contract. Get one with `ctx.contract("name")`.
 class ContractGuard {
  public:
-  ContractGuard(std::shared_ptr<const ir::Spec> spec, const std::string& name);
+  /// The directory that the code works in: its files are compared with the spec by their
+  /// names there. The default is a new directory of sdd.
+  ContractGuard& directory(const std::string& path);
 
   /// Validate `input`, call `f(input)`, validate its output and return it. An error
-  /// result fails the test (use `expect_error` when an error is expected). `f` returns a
+  /// result throws a CodedError: it fails the test (use `expect_error` when an error is
+  /// expected), and in an authorization binding it is the answer. `f` returns a
   /// `sdd::Result<T>` or a plain `T` (or throws sdd::CodedError); `input` and `T` must
   /// convert to sdd::json.
   template <class I, class F>
   auto call(const I& input, F&& f) {
-    check_input(json(input));
-    auto result = detail::invoke_result(std::forward<F>(f), input);
+    auto result = run(input, std::forward<F>(f));
     using T = typename decltype(result)::value_type;
     if (!result.ok()) fail_with(result.error());
     if constexpr (std::is_void_v<T>) {
@@ -340,14 +277,34 @@ class ContractGuard {
   template <class I, class F>
   void expect_error(const std::string& error_id, const I& input, F&& f) {
     const ir::ErrorDef& expected = expected_error(error_id);
-    check_input(json(input));
-    auto result = detail::invoke_result(std::forward<F>(f), input);
+    auto result = run(input, std::forward<F>(f));
     if (result.ok()) succeeded_unexpectedly(expected);
     check_expected(expected, result.error());
   }
 
  private:
-  void check_input(const json& input) const;
+  friend class TestContext;
+  ContractGuard(std::shared_ptr<const ir::Spec> spec, const std::string& name,
+                std::shared_ptr<detail::Talk> talk);
+
+  /// Call `f` while sdd looks at what leaves the process.
+  template <class I, class F>
+  auto run(const I& input, F&& f) {
+    begin(json(input));
+    auto result = [&] {
+      try {
+        return detail::invoke_result(std::forward<F>(f), input);
+      } catch (...) {
+        end(true);
+        throw;
+      }
+    }();
+    end(!result.ok());
+    return result;
+  }
+
+  void begin(const json& input) const;
+  void end(bool failed) const;
   void check_output(const json& output) const;
   [[noreturn]] void fail_with(const Error& error) const;
   const ir::ErrorDef& expected_error(const std::string& error_id) const;
@@ -357,6 +314,122 @@ class ContractGuard {
 
   std::shared_ptr<const ir::Spec> spec_;
   const ir::Contract* contract_;
+  std::shared_ptr<detail::Talk> talk_;
+  json options_ = json::object();
+};
+
+// --- interface guard --------------------------------------------------------------------
+
+/// What the code of the feature takes in: a consumed event (`payload`, `headers`) or a
+/// file it reads (`path`).
+struct Delivery {
+  std::string path;
+  json payload;
+  json headers;
+};
+
+/// What an interface answered. Check it with `expect`.
+class Answer {
+ public:
+  std::string outcome;               ///< An exit code, an HTTP or gRPC status, "accepted"...
+  std::optional<std::string> error;  ///< The catalog ID of the error, if any.
+  json observation;                  ///< What came back: "stdout", "body", "response"...
+
+  /// Require an outcome ("409", "NOT_FOUND") or an error of the catalog ("ERR-002").
+  Answer expect(const std::string& wanted) const;
+  /// Require an exit code or an HTTP status.
+  Answer expect(int wanted) const { return expect(std::to_string(wanted)); }
+  /// Success, or the error of the catalog that the interface answered with. Return it from
+  /// an authorization binding.
+  Result<void> result() const;
+  /// A text of the observation, such as "stdout" (empty if there is none).
+  std::string text(const std::string& name) const;
+
+ private:
+  friend class Interface;
+  Answer() = default;
+
+  std::shared_ptr<const ir::Spec> spec_;
+  std::string name_;
+  std::shared_ptr<detail::Talk> talk_;
+  size_t number_ = 0;  // in the talk
+};
+
+/// Uses a command, a server, an event or a file as its user does, and enforces its
+/// contract. Get one with `ctx.interface("name")`.
+class Interface {
+ public:
+  /// A server that the test started: "http://host:port", or "host:port" for gRPC. Without
+  /// it, sdd starts the server as tests/wiring.yaml says.
+  Interface& base_url(const std::string& url);
+  /// Where the program works (default: a new directory for each test). For a file, it
+  /// stands for the project directory, "~" and "/".
+  Interface& directory(const std::string& path);
+  /// Set a variable in the environment of a command; std::nullopt removes it.
+  Interface& environment(const std::string& name, const std::optional<std::string>& value);
+  /// How long to wait for the command or the server (default 60 seconds).
+  Interface& timeout(std::chrono::duration<double> limit);
+  /// Set the code that takes in what the feature reads: `f(const sdd::Delivery&)`. An error
+  /// (a `sdd::Result<void>` or a thrown sdd::CodedError) is the outcome "rejected".
+  template <class F>
+  Interface& receive(F f) {
+    receive_ = [f = std::move(f)](const Delivery& delivery) -> Result<void> {
+      auto result = detail::invoke_result(f, delivery);
+      if (!result.ok()) return result.error();
+      return {};
+    };
+    return *this;
+  }
+
+  /// Use the interface once. `input` is what the user gives: the arguments and options of a
+  /// command, or the "path", "query", "headers" and "body" of a request... An outcome that
+  /// the contract does not declare, or one that is not as declared, throws a Failure. Check
+  /// the answer: `place_order.use({{"body", body}}).expect(201)`.
+  Answer use(const json& input = json::object()) const;
+
+ private:
+  friend class TestContext;
+  Interface(std::shared_ptr<const ir::Spec> spec, const std::string& name,
+            std::shared_ptr<detail::Talk> talk);
+  json exchange(const json& input) const;
+  json ask(const std::string& step, json request) const;
+
+  std::shared_ptr<const ir::Spec> spec_;
+  const ir::Contract* contract_;
+  std::shared_ptr<detail::Talk> talk_;
+  json options_ = json::object();
+  std::function<Result<void>(const Delivery&)> receive_;
+};
+
+// --- services ---------------------------------------------------------------------------
+
+/// What arrived at a service: a call has an operation, a request and a body; an event has an
+/// event and a body.
+struct Received {
+  std::string operation;
+  std::string request;
+  std::string event;
+  json body;
+};
+
+/// A service of tests/wiring.yaml. Get one with `ctx.service("name")`. What a test does
+/// there is its setup, not a side effect.
+class Service {
+ public:
+  /// Where the test can prepare or read it.
+  std::string address() const;
+  /// What a fake answers in this test: `answer("charge", {{"status", 402}})`. With an array
+  /// of answers, each request gets the next one; the last one is for all that follow.
+  void answer(const std::string& operation, const json& answers) const;
+  /// What arrived in this test.
+  std::vector<Received> received() const;
+
+ private:
+  friend class TestContext;
+  Service(std::string name, std::shared_ptr<detail::Talk> talk);
+
+  std::string name_;
+  std::shared_ptr<detail::Talk> talk_;
 };
 
 // --- runner -----------------------------------------------------------------------------
@@ -390,20 +463,26 @@ class Row {
 
 class Index;
 
-/// What a registered test gets: the effects recorder and contract guards.
+/// What a test gets: guards of contracts, and the services of tests/wiring.yaml.
 class TestContext {
  public:
-  TestContext(std::shared_ptr<const Index> index, Effects effects, std::optional<size_t> feature);
-  /// The test's side-effect recorder (copies share one recording).
-  Effects& effects() { return effects_; }
+  TestContext(std::shared_ptr<const Index> index, std::optional<size_t> feature,
+              std::shared_ptr<detail::Talk> talk);
   /// A guard enforcing contract `name` ("place_order" or "feature:place_order").
   ContractGuard contract(const std::string& name) const;
+  /// A guard that uses a command, a server, an event or a file as its user does.
+  Interface interface(const std::string& name) const;
+  /// A service of tests/wiring.yaml: its address, what it answers and what it got.
+  Service service(const std::string& name) const;
 
  private:
   std::shared_ptr<const Index> index_;
-  Effects effects_;
   std::optional<size_t> feature_;
+  std::shared_ptr<detail::Talk> talk_;
 };
+
+/// The context of the running test, for the bindings that get none (of a rule...).
+TestContext& context();
 
 /// Outcome of one test.
 struct Outcome {
@@ -415,7 +494,7 @@ struct Outcome {
 struct CoverageLine {
   std::string feature;
   std::string item;
-  std::string status;  // passed | failed | skipped | missing
+  std::string status;  // passed | failed | skipped | missing | unproven
   std::string detail;
 };
 
@@ -439,7 +518,7 @@ struct StateDriver {
 using TestFn = std::function<void(TestContext&)>;
 using RuleFn = std::function<Result<json>(const Row&)>;
 using PerfFactory = std::function<std::function<void()>()>;
-using AuthzFn = std::function<Result<void>(const std::string&, Effects&)>;
+using AuthzFn = std::function<Result<void>(const std::string&, TestContext&)>;
 
 /// Builds and runs the spec tests: the `main` of a GoogleTest program.
 class Runner {
@@ -505,14 +584,14 @@ class Runner {
   /// Bind a performance budget: `factory` does the setup and returns the code to time.
   Runner& performance(const std::string& contract, PerfFactory factory);
 
-  /// Bind the authorization matrix for a contract: `f(role, effects)` calls it as `role`
-  /// with otherwise valid inputs. Wire `effects` into your test doubles: a refused call
-  /// must leave it empty.
+  /// Bind the authorization matrix for a contract: `f(role, ctx)` uses it as `role`, with
+  /// otherwise valid inputs. Use the contract through `ctx`: a refused call must have no
+  /// side effects.
   template <class F>
   Runner& authorization(const std::string& contract, F f) {
     authz_.emplace_back(contract, AuthzFn([f = std::move(f)](const std::string& role,
-                                                             Effects& effects) -> Result<void> {
-                          auto result = detail::invoke_result(f, role, effects);
+                                                             TestContext& ctx) -> Result<void> {
+                          auto result = detail::invoke_result(f, role, ctx);
                           if (!result.ok()) return result.error();
                           return {};
                         }));
@@ -525,7 +604,8 @@ class Runner {
   Runner& test_for(std::vector<std::string> ids, const std::string& name, TestFn fn);
 
   /// Run with the command-line arguments (GoogleTest flags, or substrings selecting
-  /// tests: `spec_tests BR-001`) and return the exit code.
+  /// tests: `spec_tests BR-001`) and return the exit code. `--jobs N` runs the tests in N
+  /// processes; performance budgets run alone.
   int run(int argc, char** argv);
   /// Run and return the report; throws ConfigError for configuration problems.
   Report execute(int argc, char** argv);

@@ -29,7 +29,7 @@ module Sdd
   # Calls an implementation and enforces its contract. Get one with
   # `sdd_contract("name") { |input| ... }` in an example.
   #
-  #   greet = sdd_contract("greet") { |input| Greeting.greet(input[:name]) }
+  #   greet = sdd_contract("greet", directory: dir) { |input| Greeting.greet(input[:name], dir) }
   #   greet.call(name: "Ada")                    # validates input, output and errors
   #   greet.expect_error("ERR-001", name: " ")   # requires that error
   #
@@ -40,12 +40,16 @@ module Sdd
 
     attr_reader :name, :contract, :spec
 
-    def initialize(spec, name, implementation = nil)
+    def initialize(spec, name, implementation = nil, talk:, directory: nil)
       @spec = spec
       @name = name
       @contract = Index.section(spec, "contracts")[name]
       raise Failure, "unknown contract `#{name}` in #{spec['feature']}" if @contract.nil?
+      raise Failure, not_a_function unless @contract["mode"] == "call"
 
+      @talk = talk
+      @about = { contract: "#{spec['feature']}:#{name}",
+                 options: directory ? { directory: File.absolute_path(directory) } : {} }
       @implementation = implementation
     end
 
@@ -53,9 +57,8 @@ module Sdd
     # An error it raises must be one the contract declares (it is re-raised).
     def call(input, &block)
       impl = implementation(block)
-      check_input(input)
       begin
-        result = impl.call(input)
+        result = Session.whole { run(impl, input) }
       rescue StandardError => e
         declared(e)
         raise
@@ -68,9 +71,8 @@ module Sdd
     def expect_error(error_id, input, &block)
       expected = catalog_error(error_id)
       impl = implementation(block)
-      check_input(input)
       begin
-        impl.call(input)
+        Session.whole { run(impl, input) }
       rescue StandardError => e
         return expected_error(e, error_id, expected)
       end
@@ -86,8 +88,22 @@ module Sdd
       raise ArgumentError, "give the implementation as a block (sdd_contract(\"#{@name}\") { |input| ... })"
     end
 
-    def check_input(input)
+    def not_a_function
+      "contract `#{@name}` is a #{@contract['kind']} interface, not a function: use sdd_interface(#{@name.inspect})"
+    end
+
+    # Call the implementation while sdd looks at what leaves the process.
+    def run(impl, input)
       Sdd.validate(@contract["input"], input, "#{@name} input")
+      @talk.used(@spec["feature"], @name)
+      @talk.ask("begin", **@about)
+      begin
+        result = Session.feature { impl.call(input) }
+        returned = true
+        result
+      ensure
+        @talk.ask("end", **@about, failed: !returned)
+      end
     end
 
     def catalog_error(error_id)

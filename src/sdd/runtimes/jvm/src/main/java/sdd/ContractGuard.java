@@ -1,12 +1,15 @@
 package sdd;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import com.networknt.schema.Schema;
 import com.networknt.schema.SchemaRegistry;
 import com.networknt.schema.SpecificationVersion;
 import tools.jackson.databind.JsonNode;
+import tools.jackson.databind.node.ObjectNode;
 
 /** Calls an implementation and enforces its contract. Get one with {@code ctx.contract("name")}. */
 public final class ContractGuard {
@@ -22,14 +25,37 @@ public final class ContractGuard {
     private final String name;
     private final Spec.Contract contract;
     private final Spec spec;
+    private final Consumer<String> used;
+    private final Talk talk;
+    private final ObjectNode options;
 
-    ContractGuard(Spec spec, String name) {
+    ContractGuard(Spec spec, String name, Consumer<String> used, Talk talk) {
+        this(spec, name, used, talk, Json.MAPPER.createObjectNode());
+    }
+
+    private ContractGuard(Spec spec, String name, Consumer<String> used, Talk talk, ObjectNode options) {
         this.contract = spec.contracts.get(name);
         if (contract == null) {
             throw new SpecFailure("unknown contract `" + name + "` in " + spec.feature);
         }
+        if (!contract.mode().equals("call")) {
+            throw new SpecFailure("contract `" + name + "` is a " + contract.kind()
+                    + " interface, not a function: use interfaceOf(\"" + name + "\")");
+        }
         this.spec = spec;
         this.name = name;
+        this.used = used;
+        this.talk = talk;
+        this.options = options;
+    }
+
+    /**
+     * The directory that the code works in: its files are compared with the spec by their names
+     * there (default: a new directory of sdd). Returns a new guard.
+     */
+    public ContractGuard directory(Path directory) {
+        return new ContractGuard(spec, name, used, talk, Json.MAPPER.createObjectNode()
+                .put("directory", directory.toAbsolutePath().toString()));
     }
 
     /**
@@ -37,15 +63,14 @@ public final class ContractGuard {
      * test (use {@link #expectError} when an error is expected).
      */
     public <I, T> T call(I input, Call<? super I, ? extends T> f) {
-        checkInput(input);
         T value;
         try {
-            value = f.apply(input);
+            value = run(input, f);
         } catch (Throwable error) {
             Errors.rethrowAssertions(error);
             String id = declared(error);
-            throw new SpecFailure("`" + name + "` failed with " + id + " (" + Errors.codeOf(error) + "): " + error,
-                    error);
+            throw new DeclaredError(
+                    "`" + name + "` failed with " + id + " (" + Errors.codeOf(error) + "): " + error, error);
         }
         if (contract.output() != null) {
             validate(contract.output(), toJson(value, "output"), name + " output");
@@ -59,9 +84,8 @@ public final class ContractGuard {
         if (expected == null) {
             throw new SpecFailure("unknown error " + errorId);
         }
-        checkInput(input);
         try {
-            f.apply(input);
+            run(input, f);
         } catch (Throwable error) {
             Errors.rethrowAssertions(error);
             String id = declared(error);
@@ -74,8 +98,21 @@ public final class ContractGuard {
         throw new SpecFailure("expected " + errorId + " (" + expected.code() + "), but `" + name + "` succeeded");
     }
 
-    private void checkInput(Object input) {
+    /** Call {@code f} while sdd looks at what leaves the process. */
+    private <I, T> T run(I input, Call<? super I, ? extends T> f) throws Throwable {
         validate(contract.input(), toJson(input, "input"), name + " input");
+        used.accept(null);
+        ObjectNode end = Talk.request(spec, name, options);
+        talk.ask("begin", Talk.request(spec, name, options));
+        T value;
+        try {
+            value = f.apply(input);
+        } catch (Throwable error) {
+            talk.ask("end", end.put("failed", true));
+            throw error;
+        }
+        talk.ask("end", end.put("failed", false));
+        return value;
     }
 
     private String declared(Throwable error) {
@@ -105,7 +142,7 @@ public final class ContractGuard {
     }
 
     /** Validate {@code instance} against a JSON Schema (draft 2020-12, formats included). */
-    public static void validate(JsonNode schema, JsonNode instance, String what) {
+    private static void validate(JsonNode schema, JsonNode instance, String what) {
         Schema compiled;
         try {
             compiled = REGISTRY.getSchema(schema);

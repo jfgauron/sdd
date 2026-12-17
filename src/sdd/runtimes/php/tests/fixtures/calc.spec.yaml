@@ -7,9 +7,10 @@ requirements:
     description: Adds two integers.
     contract: add
     scenarios: [{given: 1 and 2, when: they are added, then: the result is 3}]
-    side_effects: {events: [Added]}
+    side_effects: {files: {created: [added.log]}}
 contracts:
   add:
+    kind: function
     description: Adds two integers.
     input:
       type: object

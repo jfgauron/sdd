@@ -1,13 +1,13 @@
 package {{ package }}.greeting;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+
 /** Example feature created by {@code sdd init} (spec: spec/greeting.spec.yaml). Replace it. */
 public final class Greeter {
     private Greeter() {}
-
-    /** Where events are published. */
-    public interface Events {
-        void publish(String name);
-    }
 
     public record GreetRequest(String name) {}
 
@@ -29,14 +29,14 @@ public final class Greeter {
         }
     }
 
-    public static Greeting greet(GreetRequest request, Events events) throws GreetingException {
+    /** Greets someone, and adds the name to greetings.log in {@code directory}. */
+    public static Greeting greet(GreetRequest request, Path directory) throws GreetingException, IOException {
         String name = request.name().strip();
         if (name.isEmpty()) {
             throw new GreetingException("EMPTY_NAME", "the name is blank");
         }
-        if (events != null) {
-            events.publish("Greeted");
-        }
+        Files.writeString(directory.resolve("greetings.log"), name + "\n",
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
         return new Greeting("Hello, " + name + "!");
     }
 }

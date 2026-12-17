@@ -1,0 +1,15 @@
+# How the tests reach the programs of the shop, and what they use. See docs/testing.md.
+programs:
+  web:
+    start: python -m shop.web {port}
+    contracts: [place_order, cancel_order, find_order]
+  rpc:
+    start: python -m shop.rpc {port}
+    contracts: [get_order, watch_orders]
+services:
+  shop-db:
+    real: sqlite
+    path: shop.db
+  redis:
+    real: redis
+    env: REDIS_URL

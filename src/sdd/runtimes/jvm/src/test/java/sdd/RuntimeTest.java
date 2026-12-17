@@ -6,11 +6,23 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Executors;
 import java.util.function.UnaryOperator;
+import java.util.stream.IntStream;
 
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DynamicNode;
+import org.junit.jupiter.api.DynamicTest;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.opentest4j.TestAbortedException;
 
 import sdd.Report.CoverageLine;
 import sdd.Report.Outcome;
@@ -18,9 +30,12 @@ import sdd.Report.Status;
 
 /**
  * End-to-end tests of the runner on src/test/fixtures/calc.spec.yaml (read through
- * {@code sdd export}, so the sdd CLI must be installed).
+ * {@code sdd export}, so the sdd CLI must be installed). Run them with {@code sdd test -- mvn test}.
  */
 class RuntimeTest {
+    @TempDir
+    static Path temporary;
+
     record AddInput(long a, long b) {}
 
     /** An error with a code() method, like production code would have. */
@@ -38,17 +53,30 @@ class RuntimeTest {
         }
     }
 
-    static long add(long a, long b, Effects events, String role) throws CalcError {
+    /** Writes added.log in {@code directory}, if there is one. */
+    static long add(long a, long b, Path directory, String role) throws CalcError {
         if (!role.equals("user")) {
             throw new CalcError("FORBIDDEN");
         }
         if (a >= 1000 || b >= 1000) {
             throw new CalcError("TOO_BIG");
         }
-        if (events != null) {
-            events.event("Added");
+        if (directory != null) {
+            write(directory, "added.log");
         }
         return a + b;
+    }
+
+    static void write(Path directory, String name) {
+        try {
+            Files.writeString(directory.resolve(name), "x");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    static Path newDirectory() throws IOException {
+        return Files.createTempDirectory(temporary, "sdd");
     }
 
     static String sign(long n) {
@@ -89,7 +117,7 @@ class RuntimeTest {
     }
 
     static Runner base() {
-        return new Runner().specs("src/test/fixtures").strict(true).perfRuns(5).filter(null);
+        return new Runner().specs("src/test/fixtures/calc.spec.yaml").strict(true).perfRuns(5).filter(null);
     }
 
     static Runner withRule(Runner r) {
@@ -104,17 +132,28 @@ class RuntimeTest {
         return r.performance("add", () -> () -> add(1, 2, null, "user"));
     }
 
+    /** The code under test, which works in a directory. */
+    interface Code {
+        Object run(Path directory) throws Exception;
+    }
+
+    /** Calls {@code f} through the contract of add, in a new directory. */
+    static Object addAs(TestContext ctx, Object input, Code f) throws IOException {
+        Path directory = newDirectory();
+        return ctx.contract("add").directory(directory).call(input, i -> f.run(directory));
+    }
+
     static Runner withAuthz(Runner r) {
-        return r.authorization("add", (role, effects) -> add(1, 2, effects, role));
+        return r.authorization("add", (role, ctx) ->
+                addAs(ctx, new AddInput(1, 2), directory -> add(1, 2, directory, role)));
+    }
+
+    static void adds(TestContext ctx) throws IOException {
+        assertEquals(3L, addAs(ctx, new AddInput(1, 2), directory -> add(1, 2, directory, "user")));
     }
 
     static Runner withTest(Runner r) {
-        return r.test("FR-001", "add_numbers", ctx -> {
-            Effects events = ctx.effects();
-            long sum = ctx.contract("add").call(new AddInput(1, 2), i -> add(i.a(), i.b(), events, "user"));
-            assertEquals(3, sum);
-            ctx.effects().verify();
-        });
+        return r.test("FR-001", "add_numbers", RuntimeTest::adds);
     }
 
     @SafeVarargs
@@ -129,6 +168,18 @@ class RuntimeTest {
     static Runner complete() {
         return with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf, RuntimeTest::withAuthz,
                 RuntimeTest::withTest);
+    }
+
+    /** Everything except a test of FR-001, and that test. */
+    static Runner calcTest(Runner.RequirementTest f) {
+        return with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf, RuntimeTest::withAuthz)
+                .test("FR-001", "add", f);
+    }
+
+    /** Everything except the authorization of add, and that. */
+    static Runner calcAuthz(Runner.AuthorizationBinding f) {
+        return with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf, RuntimeTest::withTest)
+                .authorization("add", f);
     }
 
     static String failure(Report report, String test) {
@@ -200,76 +251,81 @@ class RuntimeTest {
 
     @Test
     void undeclaredSideEffectFails() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withAuthz)
-                .test("FR-001", "add", ctx -> {
-                    ctx.effects().event("Added");
-                    ctx.effects().event("Oops");
-                    ctx.effects().verify();
-                });
-        assertContains(failure(runner.execute(), "add"), "undeclared event `Oops`");
+        Report report = calcTest(ctx -> addAs(ctx, new AddInput(1, 2), directory -> {
+            write(directory, "oops");
+            return add(1, 2, directory, "user");
+        })).execute();
+        assertEquals("side effects do not match FR-001:\n  - undeclared created file `oops`", failure(report, "add"));
+    }
+
+    @Test
+    void aSideEffectThatDoesNotHappenFails() {
+        Report report = calcTest(ctx -> addAs(ctx, new AddInput(1, 2), directory -> 3)).execute();
+        assertContains(failure(report, "add"), "expected created file `added.log`, none");
+    }
+
+    @Test
+    void aFileOutsideTheDirectoryFails() {
+        Report report = calcTest(ctx -> addAs(ctx, new AddInput(1, 2), directory -> {
+            write(directory.getParent(), "outside");
+            return add(1, 2, directory, "user");
+        })).execute();
+        assertContains(failure(report, "add"), "outside, outside its directory");
     }
 
     @Test
     void contractInputIsValidated() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withAuthz)
-                .test("FR-001", "add", ctx -> ctx.contract("add").call(Map.of("a", 1, "b", "2"), i -> 3));
-        String message = failure(runner.execute(), "add");
+        String message = failure(
+                calcTest(ctx -> ctx.contract("add").call(Map.of("a", 1, "b", "2"), i -> 3)).execute(), "add");
         assertContains(message, "add input violates its schema");
         assertContains(message, "  - b: ");
     }
 
     @Test
     void contractOutputIsValidated() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withAuthz)
-                .test("FR-001", "add", ctx -> ctx.contract("add").call(new AddInput(1, 2), i -> "three"));
-        assertContains(failure(runner.execute(), "add"), "add output violates its schema");
+        Report report = calcTest(ctx -> ctx.contract("add").call(new AddInput(1, 2), i -> "three")).execute();
+        assertContains(failure(report, "add"), "add output violates its schema");
     }
 
     @Test
     void undeclaredErrorFails() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withAuthz)
-                .test("FR-001", "add", ctx -> ctx.contract("add").call(new AddInput(1, 2), i -> {
-                    throw new SpecError("UNUSED");
-                }));
-        assertContains(failure(runner.execute(), "add"), "which the contract does not declare in raises");
+        Report report = calcTest(ctx -> ctx.contract("add").call(new AddInput(1, 2), i -> {
+            throw new SpecError("UNUSED");
+        })).execute();
+        assertContains(failure(report, "add"), "which the contract does not declare in raises");
     }
 
     @Test
     void expectedErrorHelper() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withAuthz)
-                .test("FR-001", "add", ctx -> {
-                    ContractGuard guard = ctx.contract("add");
-                    guard.expectError("ERR-001", new AddInput(1000, 1), i -> add(i.a(), i.b(), null, "user"));
-                    guard.expectError("ERR-001", new AddInput(1, 1), i -> add(i.a(), i.b(), null, "user"));
-                });
-        assertContains(failure(runner.execute(), "add"), "expected ERR-001 (TOO_BIG), but `add` succeeded");
+        Report report = calcTest(ctx -> {
+            ContractGuard guard = ctx.contract("add");
+            guard.expectError("ERR-001", new AddInput(1000, 1), i -> add(i.a(), i.b(), null, "user"));
+            guard.expectError("ERR-001", new AddInput(1, 1), i -> add(i.a(), i.b(), null, "user"));
+        }).execute();
+        assertContains(failure(report, "add"), "expected ERR-001 (TOO_BIG), but `add` succeeded");
     }
 
     @Test
     void forbiddenRoleThatGetsThroughFails() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withTest)
-                .authorization("add", (role, effects) -> add(1, 2, effects, "user"));
-        assertContains(failure(runner.execute(), "calc::add[as-guest]"),
+        assertContains(failure(calcAuthz((role, ctx) -> adds(ctx)).execute(), "calc::add[as-guest]"),
                 "role `guest` may not call `add`, but the call succeeded (expected ERR-003 (FORBIDDEN))");
     }
 
     @Test
     void refusedCallWithSideEffectsFails() {
-        Runner runner = with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf,
-                RuntimeTest::withTest)
-                .authorization("add", (role, effects) -> {
-                    effects.event("Audit");
-                    add(1, 2, null, role);
-                });
-        String message = failure(runner.execute(), "calc::add[as-guest]");
+        Report report = calcAuthz((role, ctx) -> addAs(ctx, new AddInput(1, 2), directory -> {
+            write(directory, "audit");
+            return add(1, 2, directory, role);
+        })).execute();
+        String message = failure(report, "calc::add[as-guest]");
         assertContains(message, "refused call had side effects");
-        assertContains(message, "undeclared event `Audit`");
+        assertContains(message, "undeclared created file `audit`");
+    }
+
+    @Test
+    void refusedCallThatNobodySawFails() {
+        Report report = calcAuthz((role, ctx) -> add(1, 2, null, role)).execute();
+        assertContains(failure(report, "calc::add[as-guest]"), "nobody saw what the refused call of `add` did");
     }
 
     @Test
@@ -317,192 +373,87 @@ class RuntimeTest {
     }
 
     @Test
-    void effectsCompareReportsMissingWrongAndUndeclaredEffects() {
-        var expected = new Spec.SideEffects(
-                Map.of("orders", Json.MAPPER.getNodeFactory().numberNode(1),
-                        "carts", Json.MAPPER.getNodeFactory().stringNode("emptied")),
-                List.of(new Spec.EventEffect("OrderPlaced", 1)),
-                List.of(new Spec.ExternalCall("inventory", "reserve", null)),
-                List.of(),
-                List.of("cart:{customer_id}"));
-        Effects ok = new Effects();
-        ok.db("orders", 1);
-        ok.db("carts", "emptied");
-        ok.event("OrderPlaced");
-        ok.call("inventory", "reserve");
-        ok.call("inventory", "reserve");
-        ok.cacheInvalidated("cart:42");
-        assertEquals(List.of(), Effects.compare(expected, ok.recorded()));
-
-        Effects bad = new Effects();
-        bad.db("orders", 2);
-        bad.db("audit", 1);
-        bad.call("mailer", "send");
-        bad.cacheInvalidated("cart:1");
-        bad.cacheInvalidated("session:1");
-        List<String> problems = Effects.compare(expected, bad.recorded());
-        for (String wanted : List.of(
-                "`orders`: expected +1 rows, recorded +2",
-                "expected a change to `carts` (emptied), none recorded",
-                "undeclared change to `audit`: 1",
-                "expected event `OrderPlaced`, not emitted",
-                "expected external call `inventory.reserve`, not made",
-                "undeclared external call `mailer.send`",
-                "undeclared cache invalidation `session:1`")) {
-            assertTrue(problems.contains(wanted), () -> "missing " + wanted + " in " + problems);
-        }
-
-        bad.clear();
-        bad.assertNone();
-        bad.event("Seen");
-        assertThrows(SpecFailure.class, bad::assertNone);
-    }
-
-    // --- counts and the automatic check -------------------------------------------------
-
-    static final String AUTO = " (checked after the test, which did not call verify() or assertNone())";
-
-    /** src/test/counts: FR-001 declares counts (and `any`), FR-002 declares no side effects. */
-    static Runner tally() {
-        return new Runner().specs("src/test/counts").strict(false).filter(null);
-    }
-
-    static Runner calcTest(Runner.RequirementTest f) {
-        return with(RuntimeTest::withRule, RuntimeTest::withDoor, RuntimeTest::withPerf, RuntimeTest::withAuthz)
-                .test("FR-001", "add", f);
-    }
-
-    static void assertPassed(Report report, String test) {
-        Outcome outcome = report.outcome(test);
-        assertEquals(Status.PASSED, outcome.status(), outcome::toString);
-    }
-
-    static void emit(Effects effects, String event, int times) {
-        for (int i = 0; i < times; i++) {
-            effects.event(event);
-        }
-    }
-
-    static void call(Effects effects, String service, String operation, int times) {
-        for (int i = 0; i < times; i++) {
-            effects.call(service, operation);
-        }
-    }
-
-    @Test
-    void eventAndCallCountsAreExactUnlessAny() {
-        Report report = tally()
-                .test("FR-001", "exact", ctx -> {
-                    emit(ctx.effects(), "LinePriced", 2);
-                    emit(ctx.effects(), "Seen", 5);
-                    call(ctx.effects(), "inventory", "reserve", 1);
-                    call(ctx.effects(), "audit", "log", 3);
-                    ctx.effects().verify();
-                })
-                .test("FR-001", "wrong", ctx -> {
-                    emit(ctx.effects(), "LinePriced", 3);
-                    emit(ctx.effects(), "Seen", 1);
-                    call(ctx.effects(), "inventory", "reserve", 2);
-                    call(ctx.effects(), "audit", "log", 1);
-                    ctx.effects().verify();
-                })
-                .test("FR-001", "missing", ctx -> ctx.effects().verify())
-                .execute();
-        assertPassed(report, "exact");
-        assertEquals("side effects do not match FR-001:\n"
-                + "  - event `LinePriced`: expected 2, emitted 3\n"
-                + "  - external call `inventory.reserve`: expected 1, made 2", failure(report, "wrong"));
-        assertEquals("side effects do not match FR-001:\n"
-                + "  - expected event `LinePriced`, not emitted\n"
-                + "  - expected event `Seen`, not emitted\n"
-                + "  - expected external call `audit.log`, not made\n"
-                + "  - expected external call `inventory.reserve`, not made", failure(report, "missing"));
-    }
-
-    @Test
-    void aPlainEventIsExpectedOnce() {
-        Report report = calcTest(ctx -> {
-            emit(ctx.effects(), "Added", 2);
-            ctx.effects().verify();
-        }).execute();
-        assertEquals("side effects do not match FR-001:\n  - event `Added`: expected 1, emitted 2",
-                failure(report, "add"));
-    }
-
-    @Test
-    void aTestThatDoesNotVerifyPassesWhenTheEffectsMatch() {
-        Report report = calcTest(ctx -> {
-            ctx.effects().event("Setup");
-            ctx.effects().clear();
-            ctx.effects().event("Added");
-        }).execute();
-        assertPassed(report, "add");
-    }
-
-    @Test
-    void aTestThatDoesNotVerifyIsCheckedWhenItEnds() {
-        Report report = calcTest(ctx -> {
-            ctx.effects().event("Added");
-            ctx.effects().event("Oops");
-        }).execute();
-        assertEquals("side effects do not match FR-001" + AUTO + ":\n  - undeclared event `Oops`",
-                failure(report, "add"));
-        assertEquals("side effects do not match FR-001" + AUTO + ":\n  - expected event `Added`, not emitted",
-                failure(calcTest(ctx -> {}).execute(), "add"));
-    }
-
-    @Test
-    void assertNoneReplacesTheAutomaticCheck() {
-        // FR-001 expects `Added`: the automatic check would fail.
-        assertPassed(calcTest(ctx -> {
-            ctx.effects().assertNone();
-            ctx.effects().clear();
-        }).execute(), "add");
-        assertEquals("expected no side effects:\n  - undeclared event `Audit`",
-                failure(calcTest(ctx -> {
-                    ctx.effects().event("Audit");
-                    ctx.effects().assertNone();
-                }).execute(), "add"));
-    }
-
-    @Test
-    void aFailingVerifyIsNotCheckedAgain() {
-        Report report = calcTest(ctx -> {
-            try {
-                ctx.effects().verify();
-            } catch (SpecFailure expected) {
-                // the test decides; the flag is set either way
-            }
-        }).execute();
-        assertPassed(report, "add");
-    }
-
-    @Test
     void aFailingTestKeepsItsOwnFailure() {
-        String message = failure(calcTest(ctx -> fail("boom")).execute(), "add");
-        assertEquals("boom", message);
+        Report report = calcTest(ctx -> {
+            addAs(ctx, new AddInput(1, 2), directory -> 3);
+            fail("boom");
+        }).execute();
+        assertEquals("boom", failure(report, "add"));
     }
 
+    /** Strict mode applies: a requirement without a passing test must fail the build. */
     @Test
-    void requirementsWithoutSideEffectsAreNotChecked() {
-        Report report = tally()
-                .test("FR-002", "read", ctx -> ctx.effects().event("Anything"))
-                .testFor(List.of("FR-002", "FR-001"), "both", ctx -> {
-                    emit(ctx.effects(), "LinePriced", 1);
-                    call(ctx.effects(), "inventory", "reserve", 1);
-                    call(ctx.effects(), "audit", "log", 1);
-                })
-                .execute();
-        assertPassed(report, "read");
-        assertEquals("side effects do not match FR-001" + AUTO + ":\n"
-                + "  - event `LinePriced`: expected 2, emitted 1\n"
-                + "  - expected event `Seen`, not emitted", failure(report, "both"));
+    void anAbortedTestIsSkippedAndDoesNotCover() throws Throwable {
+        Runner runner = calcTest(ctx -> addAs(ctx, new AddInput(1, 2), directory -> {
+            Assumptions.assumeTrue(false, "no printer");
+            return 3;
+        }));
+        Report report = runner.execute();
+        assertEquals(new Outcome(Status.SKIPPED, "Assumption failed: no printer"), report.outcome("add"));
+        CoverageLine line = report.coverage().get(0);
+        assertEquals("skipped", line.status(), line::toString);
+        assertFalse(report.testsFailed());
+        assertTrue(report.strictFailed());
+
+        for (DynamicNode node : runner.tests().toList()) {
+            var test = ((DynamicTest) node).getExecutable();
+            switch (node.getDisplayName()) {
+                case "add" -> assertThrows(TestAbortedException.class, test);
+                case Runner.COVERAGE_TEST -> assertContains(
+                        assertThrows(SpecFailure.class, test).getMessage(), "skipped FR-001");
+                default -> test.execute();
+            }
+        }
+
+        assertFalse(calcTest(ctx -> Assumptions.abort("no printer")).test("FR-001", "other", RuntimeTest::adds)
+                .execute().failed());
+    }
+
+    /** What the JVM and the tools around it do is not a side effect of the function. */
+    @Test
+    void theWorkOfTheJvmIsNotASideEffect() {
+        Report report = calcTest(ctx -> addAs(ctx, new AddInput(1, 2), directory -> {
+            System.out.println("printed by the function");
+            System.err.println("printed by the function");
+            System.gc();
+            IntStream.range(0, 1000).parallel().mapToObj(i -> "n" + i).toList();
+            var thread = Executors.newSingleThreadExecutor();
+            try {
+                return thread.submit(() -> add(1, 2, directory, "user")).get();
+            } finally {
+                thread.shutdown();
+            }
+        })).execute();
+        assertEquals(Status.PASSED, report.outcome("add").status(), report::toString);
+    }
+
+    /** The environment of this process cannot change: run the tests in another one. */
+    @Test
+    void withoutASessionSideEffectsAreUnproven() throws Exception {
+        var command = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", System.getProperty("java.class.path"), WithoutSession.class.getName(), temporary.toString())
+                .redirectErrorStream(true);
+        command.environment().remove("SDD_SESSION");
+        command.environment().remove("SDD_UNSEEN");
+        Process process = command.start();
+        String told = new String(process.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assertEquals(0, process.waitFor(), told);
+        assertContains(told, "unproven FR-001 Add numbers  (its side effects are not proven: run the tests with `sdd test`");
+        assertContains(told, "tests failed: false, strict failed: true");
+    }
+
+    static final class WithoutSession {
+        public static void main(String[] args) {
+            temporary = Path.of(args[0]);
+            Report report = complete().execute();
+            System.out.println("tests failed: " + report.testsFailed() + ", strict failed: " + report.strictFailed());
+        }
     }
 
     @Test
     void irVersion1IsRejected() {
         var error = assertThrows(ConfigurationError.class,
                 () -> base().withIrJson("{\"sdd_ir\": 1, \"specs\": []}").execute());
-        assertContains(error.getMessage(), "spec document version 1 is not supported (expected 2)");
+        assertContains(error.getMessage(), "spec document version 1 is not supported (expected 4)");
     }
 }

@@ -1,5 +1,5 @@
-# C++ runtime for sdd specs (also used to test C code): generated tests, effects
-# recorder, contract guard, coverage. Built on GoogleTest, nlohmann/json and valijson.
+# C++ runtime for sdd specs (also used to test C code): generated tests, contract and
+# interface guards, coverage. Built on GoogleTest, nlohmann/json and valijson.
 #
 # Use it from a project with:
 #
@@ -48,9 +48,11 @@ endif()
 
 add_library(sdd_runtime STATIC
   src/contract.cpp
-  src/effects.cpp
+  src/interface.cpp
   src/ir.cpp
-  src/runner.cpp)
+  src/runner.cpp
+  src/session.cpp
+  src/workers.cpp)
 add_library(sdd::runtime ALIAS sdd_runtime)
 target_include_directories(sdd_runtime PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(sdd_runtime PUBLIC cxx_std_17)
@@ -63,7 +65,7 @@ if(PROJECT_IS_TOP_LEVEL)
   enable_testing()
   add_executable(calc_scenarios tests/calc_scenarios.cpp)
   target_link_libraries(calc_scenarios PRIVATE sdd::runtime)
-  add_executable(runtime_tests tests/runtime_tests.cpp tests/effects_tests.cpp)
+  add_executable(runtime_tests tests/runtime_tests.cpp tests/unit_tests.cpp)
   target_link_libraries(runtime_tests PRIVATE sdd::runtime GTest::gtest_main)
   target_compile_definitions(runtime_tests PRIVATE
     CALC_SCENARIOS="$<TARGET_FILE:calc_scenarios>"

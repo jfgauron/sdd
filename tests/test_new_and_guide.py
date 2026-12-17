@@ -7,7 +7,7 @@ from sdd.cli import main
 
 
 def test_new_creates_a_valid_skeleton(tmp_path):
-    assert main(["new", "demo-feature", "-d", str(tmp_path)]) == 0
+    assert main(["new", "--kind", "http", "demo-feature", "-d", str(tmp_path)]) == 0
     path = tmp_path / "demo_feature.spec.yaml"
     spec = load_spec(path)
     assert spec.feature == "demo-feature"
@@ -15,18 +15,21 @@ def test_new_creates_a_valid_skeleton(tmp_path):
 
 
 def test_new_quotes_titles_safely(tmp_path):
-    assert main(["new", "x", "-d", str(tmp_path), "--title", 'Tricky: "title" #1']) == 0
+    assert (
+        main(["new", "--kind", "http", "x", "-d", str(tmp_path), "--title", 'Tricky: "title" #1'])
+        == 0
+    )
     assert load_spec(tmp_path / "x.spec.yaml").title == 'Tricky: "title" #1'
 
 
 def test_new_refuses_to_overwrite(tmp_path):
-    assert main(["new", "demo", "-d", str(tmp_path)]) == 0
-    assert main(["new", "demo", "-d", str(tmp_path)]) == 1
-    assert main(["new", "demo", "-d", str(tmp_path), "--force"]) == 0
+    assert main(["new", "--kind", "http", "demo", "-d", str(tmp_path)]) == 0
+    assert main(["new", "--kind", "http", "demo", "-d", str(tmp_path)]) == 1
+    assert main(["new", "--kind", "http", "demo", "-d", str(tmp_path), "--force"]) == 0
 
 
 def test_new_rejects_bad_feature_name(tmp_path):
-    assert main(["new", "Bad Name", "-d", str(tmp_path)]) == 2
+    assert main(["new", "--kind", "http", "Bad Name", "-d", str(tmp_path)]) == 2
 
 
 def test_guide_prints(capsys):

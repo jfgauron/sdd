@@ -1,8 +1,6 @@
 package sdd;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -10,13 +8,18 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.DynamicContainer;
 import org.junit.jupiter.api.DynamicNode;
 import org.junit.jupiter.api.DynamicTest;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.opentest4j.TestAbortedException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.node.ObjectNode;
 
@@ -39,7 +42,7 @@ import sdd.Report.Status;
  *             .rule("BR-001", row -> Map.of("status", approve(row.getLong("total_cents"))))
  *             .stateMachine("order", new OrderLifecycle())
  *             .performance("place_order", () -> { var svc = setup(); return () -> svc.placeOrder(...); })
- *             .authorization("place_order", (role, effects) -> placeAs(role, effects))
+ *             .authorization("place_order", (role, ctx) -> placeAs(role, ctx))
  *             .test("FR-001", "place order for in-stock items", SpecTest::placeOrderForInStockItems)
  *             .tests();
  * }
@@ -56,10 +59,10 @@ public final class Runner {
         Object apply(Row row) throws Exception;
     }
 
-    /** Calls a contract as {@code role} with otherwise valid inputs; wire {@code effects} into test doubles. */
+    /** Uses a contract through {@code ctx} as {@code role}, with otherwise valid inputs. */
     @FunctionalInterface
     public interface AuthorizationBinding {
-        void call(String role, Effects effects) throws Exception;
+        void call(String role, TestContext ctx) throws Exception;
     }
 
     /** Does the setup and returns the code to time. */
@@ -74,7 +77,11 @@ public final class Runner {
         void run() throws Exception;
     }
 
-    /** A requirement test. */
+    /**
+     * A requirement test. When it passes, sdd compares what left the program with the
+     * {@code side_effects} of its requirements, and requires that each answer of an interface was
+     * checked with {@code expect}.
+     */
     @FunctionalInterface
     public interface RequirementTest {
         void run(TestContext ctx) throws Exception;
@@ -82,7 +89,7 @@ public final class Runner {
 
     @FunctionalInterface
     private interface Body {
-        void run() throws Throwable;
+        void run(TestContext ctx) throws Throwable;
     }
 
     private interface StateCheck {
@@ -91,11 +98,22 @@ public final class Runner {
 
     private record Key(String feature, String kind, String name) {}
 
-    private record Case(String name, List<Key> keys, Body body, String skip) {}
+    /** {@code feature} is the index of its spec, {@code requirements} those that it shows. */
+    private record Case(String name, Integer feature, List<Key> keys, List<String> requirements, Body body,
+            String skip) {}
 
     private record Registered(List<String> ids, String name, RequirementTest f) {}
 
     record Ref(int spec, String id) {}
+
+    /** One use of a contract by a test ({@code outcome} is null for a function). */
+    record Use(String test, String feature, String contract, String outcome) {}
+
+    /** A requirement ({@code feature:FR-001}) that a test shows. */
+    private record Proof(String test, String requirement) {}
+
+    /** The kinds that run in a process of their own. */
+    private static final Set<String> OUTSIDE = Set.of("cli", "http", "graphql", "grpc");
 
     /** The test that prints the coverage report (and enforces strict mode). */
     public static final String COVERAGE_TEST = "sdd spec coverage";
@@ -103,6 +121,7 @@ public final class Runner {
     private List<String> specPaths = List.of("spec");
     private Path root = Path.of(System.getProperty("user.dir"));
     private boolean strict;
+    private boolean parallel;
     private int perfRuns = 30;
     private String filter = emptyToNull(System.getProperty("sdd.filter"));
     private String irJson;
@@ -111,6 +130,8 @@ public final class Runner {
     private final Map<String, PerformanceBinding> performance = new LinkedHashMap<>();
     private final Map<String, AuthorizationBinding> authorization = new LinkedHashMap<>();
     private final List<Registered> tests = new ArrayList<>();
+    /** That of the binding that runs in this thread: tests can run at the same time. */
+    private final ThreadLocal<TestContext> current = new InheritableThreadLocal<>();
 
     /** Spec files or directories, relative to the project root (default: {@code "spec"}). */
     public Runner specs(String... paths) {
@@ -133,6 +154,17 @@ public final class Runner {
     /** Fail the run when a spec item has no passing test (not enforced on filtered runs). */
     public Runner strict(boolean strict) {
         this.strict = strict;
+        return this;
+    }
+
+    /**
+     * Let tests of commands and servers run at the same time, in as many threads as JUnit has
+     * ({@code junit.jupiter.execution.parallel.enabled=true} in junit-platform.properties). The
+     * others run afterwards, one after another: they call code in this process, where nobody can
+     * tell apart what two threads do.
+     */
+    public Runner parallel(boolean parallel) {
+        this.parallel = parallel;
         return this;
     }
 
@@ -171,12 +203,22 @@ public final class Runner {
     }
 
     /**
-     * Bind the authorization matrix for a contract: {@code f(role, effects)} calls it as
-     * {@code role} with otherwise valid inputs. A refused call must leave {@code effects} empty.
+     * Bind the authorization matrix for a contract: {@code f(role, ctx)} uses it as
+     * {@code role}, with otherwise valid inputs. Use the contract through {@code ctx}: a refused call
+     * must have no side effects.
      */
     public Runner authorization(String contract, AuthorizationBinding f) {
         authorization.put(contract, f);
         return this;
+    }
+
+    /** What a test gets, for the bindings of a rule, a state machine or a budget, which get none. */
+    public TestContext context() {
+        TestContext found = current.get();
+        if (found == null) {
+            throw new IllegalStateException("context: use it inside a binding, when the runner runs");
+        }
+        return found;
     }
 
     /** Register a test that verifies one spec item (e.g. {@code "FR-001"}). */
@@ -199,17 +241,20 @@ public final class Runner {
     public Stream<DynamicNode> tests() {
         Plan plan = plan();
         Map<String, Outcome> outcomes = Collections.synchronizedMap(new TreeMap<>());
+        List<DynamicNode> together = new ArrayList<>();
         List<DynamicNode> nodes = new ArrayList<>();
         for (Case c : plan.cases) {
             if (!selected(c)) {
                 continue;
             }
-            nodes.add(DynamicTest.dynamicTest(c.name(), () -> {
+            boolean alone = !parallel || alone(plan, c);
+            ExecutionMode mode = alone ? ExecutionMode.SAME_THREAD : ExecutionMode.CONCURRENT;
+            (alone ? nodes : together).add(test(c.name(), mode, () -> {
                 if (c.body() == null) {
                     outcomes.put(c.name(), new Outcome(Status.SKIPPED, c.skip()));
                     Assumptions.abort(c.skip());
                 }
-                Throwable error = run(c, outcomes);
+                Throwable error = run(plan, c, outcomes);
                 if (error instanceof SpecFailure failure) {
                     // Name the test: build tools do not always show dynamic tests' names.
                     SpecFailure named = new SpecFailure("[" + c.name() + "] " + failure.getMessage(), failure.getCause());
@@ -221,7 +266,12 @@ public final class Runner {
                 }
             }));
         }
-        nodes.add(DynamicTest.dynamicTest(COVERAGE_TEST, () -> {
+        if (!together.isEmpty()) {
+            // It ends when all its tests ended.
+            nodes.add(0, DynamicContainer.dynamicContainer(
+                    to -> to.displayName("spec").executionMode(ExecutionMode.SAME_THREAD).children(together)));
+        }
+        nodes.add(test(COVERAGE_TEST, ExecutionMode.SAME_THREAD, () -> {
             Report report = finish(plan, outcomes);
             if (report.strictFailed()) {
                 List<String> lines = report.coverage().stream()
@@ -235,6 +285,24 @@ public final class Runner {
         return nodes.stream();
     }
 
+    /** If no other test can run beside it: it can call code in this process, or it takes the time. */
+    private static boolean alone(Plan plan, Case c) {
+        if (c.feature() == null || c.keys().stream().anyMatch(key -> key.kind().equals("performance"))) {
+            return true;
+        }
+        Stream<Spec.Contract> contracts = c.requirements().isEmpty()
+                ? plan.index.spec(c.feature()).contracts.values().stream()
+                : c.keys().stream().filter(key -> key.kind().equals("requirement")).map(key -> {
+                    Spec spec = plan.index.spec(key.feature());
+                    return spec.contracts.get(spec.requirements.get(key.name()).contract());
+                });
+        return !contracts.allMatch(contract -> contract != null && OUTSIDE.contains(contract.kind()));
+    }
+
+    private static DynamicTest test(String name, ExecutionMode mode, Executable body) {
+        return DynamicTest.dynamicTest(to -> to.displayName(name).executionMode(mode).executable(body));
+    }
+
     /** Run every test now, print the coverage report and return the results. */
     public Report execute() {
         Plan plan = plan();
@@ -246,7 +314,7 @@ public final class Runner {
             if (c.body() == null) {
                 outcomes.put(c.name(), new Outcome(Status.SKIPPED, c.skip()));
             } else {
-                run(c, outcomes);
+                run(plan, c, outcomes);
             }
         }
         return finish(plan, outcomes);
@@ -256,19 +324,47 @@ public final class Runner {
         return filter == null || c.name().contains(filter);
     }
 
-    private static Throwable run(Case c, Map<String, Outcome> outcomes) {
+    private Throwable run(Plan plan, Case c, Map<String, Outcome> outcomes) {
+        Talk talk = new Talk(c.name(), root, specPaths, c.requirements());
+        TestContext ctx = new TestContext(plan, c.name(), c.feature(), talk);
+        current.set(ctx);
+        Throwable error = null;
         try {
-            c.body().run();
-            outcomes.put(c.name(), new Outcome(Status.PASSED, ""));
-            return null;
-        } catch (Throwable error) {
-            outcomes.put(c.name(), new Outcome(Status.FAILED, describe(error)));
+            c.body().run(ctx);
+        } catch (Throwable thrown) {
+            error = thrown;
+        } finally {
+            current.remove();
+        }
+        error = finish(plan, c, talk, error);
+        Status status = error == null ? Status.PASSED
+                : error instanceof TestAbortedException ? Status.SKIPPED : Status.FAILED;
+        outcomes.put(c.name(), new Outcome(status, error == null ? "" : describe(error)));
+        return error;
+    }
+
+    /** Ask sdd what it saw. A failed test keeps its own failure. */
+    private static Throwable finish(Plan plan, Case c, Talk talk, Throwable error) {
+        JsonNode found;
+        try {
+            found = talk.finish();
+        } catch (SpecFailure problem) {
+            return error == null ? problem : error;
+        }
+        if (error != null) {
             return error;
         }
+        found.path("proven").forEach(ref -> plan.proven.add(new Proof(c.name(), ref.asString())));
+        found.path("unproven").properties().forEach(why ->
+                plan.unproven.put(new Proof(c.name(), why.getKey()), why.getValue().asString()));
+        List<String> problems = new ArrayList<>();
+        found.path("problems").forEach(problem -> problems.add(problem.asString()));
+        problems.addAll(talk.untold());
+        return problems.isEmpty() ? null : new SpecFailure(String.join("\n", problems));
     }
 
     private static String describe(Throwable error) {
-        if (error instanceof AssertionError && error.getMessage() != null) {
+        if ((error instanceof AssertionError || error instanceof TestAbortedException) && error.getMessage() != null) {
             return error.getMessage();
         }
         return error.toString();
@@ -291,9 +387,13 @@ public final class Runner {
 
     // --- planning --------------------------------------------------------------------
 
-    private static final class Plan {
+    static final class Plan {
         final Index index;
-        final List<Case> cases = new ArrayList<>();
+        private final List<Case> cases = new ArrayList<>();
+        final Set<Use> uses = ConcurrentHashMap.newKeySet();
+        private final Set<Proof> proven = ConcurrentHashMap.newKeySet();
+        /** Why a test that passed did not prove the side effects. */
+        private final Map<Proof, String> unproven = new ConcurrentHashMap<>();
 
         Plan(Index index) {
             this.index = index;
@@ -321,8 +421,9 @@ public final class Runner {
                     int number = row;
                     plan.cases.add(new Case(
                             feature + "::" + ruleId + "[" + row + "]",
-                            List.of(new Key(feature, "rule", ruleId)),
-                            binding == null ? null : () -> checkRuleRow(spec, ruleId, number, binding),
+                            specIndex,
+                            List.of(new Key(feature, "rule", ruleId)), List.of(),
+                            binding == null ? null : ctx -> checkRuleRow(spec, ruleId, number, binding),
                             missingBinding("rule", ruleId)));
                 }
             }
@@ -332,8 +433,9 @@ public final class Runner {
                 for (String source : entry.getValue().transitions().keySet()) {
                     plan.cases.add(new Case(
                             feature + "::" + machine + "[" + source + "]",
-                            List.of(new Key(feature, "state", machine)),
-                            binding == null ? null : () -> binding.check(machine, entry.getValue(), source),
+                            specIndex,
+                            List.of(new Key(feature, "state", machine)), List.of(),
+                            binding == null ? null : ctx -> binding.check(machine, entry.getValue(), source),
                             missingBinding("stateMachine", machine)));
                 }
             }
@@ -345,20 +447,22 @@ public final class Runner {
                 int runs = perfRuns;
                 plan.cases.add(new Case(
                         feature + "::" + contract + "[performance]",
-                        List.of(new Key(feature, "performance", contract)),
-                        binding == null || !latency ? null : () -> checkPerformance(contract, budget, binding, runs),
+                        specIndex,
+                        List.of(new Key(feature, "performance", contract)), List.of(),
+                        binding == null || !latency ? null : ctx -> checkPerformance(contract, budget, binding, runs),
                         latency
                                 ? missingBinding("performance", contract)
                                 : "throughput budgets need a load test; only latency is checked here"));
             }
             if (!spec.security.authz().isEmpty()) {
-                for (String contract : spec.contracts.keySet()) {
+                for (String contract : roleContracts(spec)) {
                     AuthorizationBinding binding = authzBindings.get(new Ref(specIndex, contract));
                     for (String role : spec.security.authz().keySet()) {
                         plan.cases.add(new Case(
                                 feature + "::" + contract + "[as-" + role + "]",
-                                List.of(new Key(feature, "authorization", contract)),
-                                binding == null ? null : () -> checkAuthorization(spec, contract, role, binding),
+                                specIndex,
+                                List.of(new Key(feature, "authorization", contract)), List.of(),
+                                binding == null ? null : ctx -> checkAuthorization(spec, contract, role, binding, ctx),
                                 missingBinding("authorization", contract)));
                     }
                 }
@@ -368,7 +472,6 @@ public final class Runner {
         for (Registered test : tests) {
             List<Key> keys = new ArrayList<>();
             List<String> requirements = new ArrayList<>();
-            List<Effects.Resolved> declared = new ArrayList<>();
             Integer feature = null;
             for (String id : test.ids()) {
                 try {
@@ -381,29 +484,12 @@ public final class Runner {
                     }
                     if (spec.requirements.containsKey(ref.id())) {
                         requirements.add(spec.feature + ":" + ref.id());
-                        declared.add(new Effects.Resolved(ref.id(), spec.requirements.get(ref.id()).sideEffects()));
                     }
                 } catch (IllegalArgumentException e) {
                     problems.add(".test(" + quote(id) + ", " + quote(test.name()) + "): " + e.getMessage());
                 }
             }
-            String defaultRequirement = requirements.size() == 1 ? requirements.get(0) : null;
-            Integer preferred = feature;
-            plan.cases.add(new Case(test.name(), keys, () -> {
-                Effects effects = new Effects(r -> {
-                    Ref ref;
-                    try {
-                        ref = index.resolveIn(r, "requirements", null);
-                    } catch (IllegalArgumentException e) {
-                        throw new SpecFailure(e.getMessage());
-                    }
-                    return new Effects.Resolved(
-                            ref.id(), index.spec(ref.spec()).requirements.get(ref.id()).sideEffects());
-                }, defaultRequirement);
-                test.f().run(new TestContext(index, effects, preferred));
-                // Only reached when the test passed: a failing test keeps its own failure.
-                effects.autoVerify(declared);
-            }, null));
+            plan.cases.add(new Case(test.name(), feature, keys, requirements, ctx -> test.f().run(ctx), null));
         }
 
         if (!problems.isEmpty()) {
@@ -457,45 +543,20 @@ public final class Runner {
     }
 
     private JsonNode export() {
-        String bin = emptyToNull(System.getenv("SDD_BIN"));
-        if (bin == null) {
-            bin = "sdd";
-        }
-        List<String> command = new ArrayList<>(List.of(bin, "export"));
-        command.addAll(specPaths);
-        Process process;
+        SddCli.Ran ran;
         try {
-            process = new ProcessBuilder(command).directory(root.toFile()).start();
+            ran = SddCli.run(root, "export", specPaths, "");
         } catch (IOException e) {
-            throw new ConfigurationError("cannot run `" + bin + " export`: " + e.getMessage()
-                    + ". Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN.");
+            throw new ConfigurationError(e.getMessage() + ". Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN.");
+        }
+        if (ran.status() != 0) {
+            throw new ConfigurationError("`sdd export " + String.join(" ", specPaths) + "` failed:\n"
+                    + ran.stderr().strip());
         }
         try {
-            process.getOutputStream().close();
-            CompletableFuture<String> stderr = CompletableFuture.supplyAsync(() -> readAll(process.getErrorStream()));
-            String stdout = readAll(process.getInputStream());
-            int status = process.waitFor();
-            if (status != 0) {
-                throw new ConfigurationError("`" + bin + " export " + String.join(" ", specPaths) + "` failed:\n"
-                        + stderr.join().strip());
-            }
-            return Json.MAPPER.readTree(stdout);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new ConfigurationError("interrupted while running `" + bin + " export`");
-        } catch (IOException | RuntimeException e) {
-            if (e instanceof ConfigurationError ce) {
-                throw ce;
-            }
-            throw new ConfigurationError("cannot read `" + bin + " export` output: " + e.getMessage());
-        }
-    }
-
-    private static String readAll(InputStream in) {
-        try (in) {
-            return new String(in.readAllBytes(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
+            return Json.MAPPER.readTree(ran.stdout());
+        } catch (RuntimeException e) {
+            throw new ConfigurationError("cannot read the output of `sdd export`: " + e.getMessage());
         }
     }
 
@@ -512,26 +573,35 @@ public final class Runner {
         return null;
     }
 
+    /** The contracts that the authorization matrix applies to. */
+    private static List<String> roleContracts(Spec spec) {
+        return spec.contracts.keySet().stream().filter(k -> spec.contracts.get(k).roles()).toList();
+    }
+
     private static List<Key> coverageKeys(Index index) {
         List<Key> keys = new ArrayList<>();
         for (Spec spec : index.specs) {
             String f = spec.feature;
             spec.requirements.keySet().forEach(k -> keys.add(new Key(f, "requirement", k)));
+            spec.contracts.forEach((k, contract) -> contract.outcomes()
+                    .forEach(outcome -> keys.add(new Key(f, "outcome", k + "." + outcome))));
             spec.rules.keySet().forEach(k -> keys.add(new Key(f, "rule", k)));
             spec.states.keySet().forEach(k -> keys.add(new Key(f, "state", k)));
             spec.performance.keySet().forEach(k -> keys.add(new Key(f, "performance", k)));
             if (!spec.security.authz().isEmpty()) {
-                spec.contracts.keySet().forEach(k -> keys.add(new Key(f, "authorization", k)));
+                roleContracts(spec).forEach(k -> keys.add(new Key(f, "authorization", k)));
             }
         }
         return keys;
     }
 
     private static String label(Index index, Key key) {
-        Spec spec = index.specs.stream().filter(s -> s.feature.equals(key.feature())).findFirst().orElseThrow();
+        Spec spec = index.spec(key.feature());
         String name = key.name();
         return switch (key.kind()) {
             case "requirement" -> name + " " + spec.requirements.get(name).title();
+            case "outcome" -> "outcome " + name.substring(name.indexOf('.') + 1) + " of `"
+                    + name.substring(0, name.indexOf('.')) + "`";
             case "rule" -> name + " " + spec.rules.get(name).title();
             case "state" -> "state machine `" + name + "`";
             case "authorization" -> "authorization for `" + name + "`";
@@ -543,6 +613,7 @@ public final class Runner {
         String name = key.name();
         return switch (key.kind()) {
             case "requirement" -> "no test registered with .test(" + quote(name) + ", ...)";
+            case "outcome" -> "no passing test saw it";
             case "rule" -> missingBinding("rule", name);
             case "state" -> missingBinding("stateMachine", name);
             case "authorization" -> missingBinding("authorization", name);
@@ -550,14 +621,62 @@ public final class Runner {
         };
     }
 
+    private static boolean passed(Map<String, Outcome> outcomes, String test) {
+        return outcomes.containsKey(test) && outcomes.get(test).status() == Status.PASSED;
+    }
+
+    /** The contract of a requirement when none of its passing tests used it, else null. */
+    private static String unusedContract(Plan plan, Map<String, Outcome> outcomes, Key key) {
+        if (!key.kind().equals("requirement")) {
+            return null;
+        }
+        String contract = plan.index.spec(key.feature()).requirements.get(key.name()).contract();
+        boolean used = plan.cases.stream()
+                .filter(c -> c.keys().contains(key) && passed(outcomes, c.name()))
+                .anyMatch(c -> plan.uses.stream().anyMatch(u -> u.test().equals(c.name())
+                        && u.feature().equals(key.feature()) && u.contract().equals(contract)));
+        return used ? null : contract;
+    }
+
+    /** Why nobody knows that the declared side effects of a requirement are the real ones, else null. */
+    private static String whyUnproven(Plan plan, Map<String, Outcome> outcomes, Key key) {
+        if (!key.kind().equals("requirement")) {
+            return null;
+        }
+        Spec spec = plan.index.spec(key.feature());
+        if (!spec.requirements.get(key.name()).sideEffects()) {
+            return null;
+        }
+        String why = "no passing test of it used a contract";
+        for (Case c : plan.cases) {
+            if (!c.keys().contains(key) || !passed(outcomes, c.name())) {
+                continue;
+            }
+            Proof shown = new Proof(c.name(), key.feature() + ":" + key.name());
+            if (plan.proven.contains(shown)) {
+                return null;
+            }
+            why = plan.unproven.getOrDefault(shown, why);
+        }
+        return "its side effects are not proven: " + (Talk.notSeen() == null ? why : Talk.notSeen());
+    }
+
     private static List<CoverageLine> coverage(Plan plan, Map<String, Outcome> outcomes) {
         List<CoverageLine> lines = new ArrayList<>();
         for (Key key : coverageKeys(plan.index)) {
-            List<Outcome> results = plan.cases.stream()
+            List<Outcome> results = new ArrayList<>(plan.cases.stream()
                     .filter(c -> c.keys().contains(key))
                     .map(c -> outcomes.get(c.name()))
                     .filter(o -> o != null)
-                    .toList();
+                    .toList());
+            if (key.kind().equals("outcome")) {
+                plan.uses.stream()
+                        .filter(u -> u.feature().equals(key.feature()) && passed(outcomes, u.test())
+                                && key.name().equals(u.contract() + "." + u.outcome()))
+                        .forEach(u -> results.add(outcomes.get(u.test())));
+            }
+            String unused = unusedContract(plan, outcomes, key);
+            String unproven = whyUnproven(plan, outcomes, key);
             long failed = results.stream().filter(o -> o.status() == Status.FAILED).count();
             long passed = results.stream().filter(o -> o.status() == Status.PASSED).count();
             String status;
@@ -565,6 +684,12 @@ public final class Runner {
             if (failed > 0) {
                 status = "failed";
                 detail = failed + " failing test(s)";
+            } else if (passed > 0 && unused != null) {
+                status = "unproven";
+                detail = "no passing test of it used `" + unused + "` through sdd";
+            } else if (passed > 0 && unproven != null) {
+                status = "unproven";
+                detail = unproven;
             } else if (passed > 0) {
                 status = "passed";
                 detail = results.size() + " test(s)";
@@ -617,6 +742,10 @@ public final class Runner {
 
         Spec spec(int i) {
             return specs.get(i);
+        }
+
+        Spec spec(String feature) {
+            return specs.stream().filter(s -> s.feature.equals(feature)).findFirst().orElseThrow();
         }
 
         private static boolean hasId(Spec spec, String id) {
@@ -809,13 +938,13 @@ public final class Runner {
                 : Double.toString(value);
     }
 
-    private static void checkAuthorization(Spec spec, String contract, String role, AuthorizationBinding f) {
+    private static void checkAuthorization(Spec spec, String contract, String role, AuthorizationBinding f,
+            TestContext ctx) {
         boolean allowed = spec.security.authz().get(role).contains(contract);
         String denied = spec.security.deniedError();
         String denial = denied == null ? "an error" : denied + " (" + spec.errors.get(denied).code() + ")";
-        Effects effects = new Effects();
         try {
-            f.call(role, effects);
+            f.call(role, ctx);
         } catch (Throwable error) {
             Errors.rethrowAssertions(error);
             String code = Errors.codeOf(error);
@@ -827,10 +956,10 @@ public final class Runner {
             if (allowed) {
                 throw new SpecFailure("role `" + role + "` may call `" + contract + "`, but was denied", error);
             }
-            List<String> problems = Effects.compare(Spec.SideEffects.NONE, effects.recorded());
-            if (!problems.isEmpty()) {
-                throw new SpecFailure("role `" + role + "` was refused `" + contract
-                        + "`, but the refused call had side effects:\n  - " + String.join("\n  - ", problems));
+            ctx.talk.denied();
+            if (Talk.notSeen() == null && !ctx.used(contract)) {
+                throw new SpecFailure("nobody saw what the refused call of `" + contract + "` did: the binding must use"
+                        + " the contract through its ctx", error);
             }
             return;
         }

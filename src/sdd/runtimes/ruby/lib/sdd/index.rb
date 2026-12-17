@@ -4,13 +4,10 @@ require "json"
 require "open3"
 
 module Sdd
-  IR_VERSION = 2
+  IR_VERSION = 4
 
   # Lookups in one exported spec Hash (available as class methods of Sdd::Index).
   module SpecLookup
-    COVERAGE_SECTIONS = [%w[requirements requirement], %w[rules rule], %w[states state],
-                         %w[performance performance]].freeze
-
     def section(spec, name)
       spec[name] || {}
     end
@@ -29,12 +26,20 @@ module Sdd
 
     # Every item of `spec` that needs a passing test: [feature, kind, name].
     def coverage_keys_of(spec)
-      feature = spec["feature"]
-      keys = COVERAGE_SECTIONS.flat_map do |name, kind|
-        section(spec, name).keys.map { |k| [feature, kind, k] }
-      end
-      keys += section(spec, "contracts").keys.map { |k| [feature, "authorization", k] } if authz?(spec)
-      keys
+      items = { "requirement" => section(spec, "requirements").keys, "outcome" => outcomes(spec),
+                "rule" => section(spec, "rules").keys, "state" => section(spec, "states").keys,
+                "performance" => section(spec, "performance").keys, "authorization" => role_contracts(spec) }
+      items.flat_map { |kind, names| names.map { |name| [spec["feature"], kind, name] } }
+    end
+
+    # "contract.outcome" of each outcome that tests must see.
+    def outcomes(spec)
+      section(spec, "contracts").flat_map { |name, contract| contract["outcomes"].map { |o| "#{name}.#{o}" } }
+    end
+
+    # The contracts that the authorization matrix applies to.
+    def role_contracts(spec)
+      authz?(spec) ? section(spec, "contracts").select { |_, contract| contract["roles"] }.keys : []
     end
 
     def authz?(spec)
@@ -157,11 +162,18 @@ module Sdd
       s = feature_spec(feature)
       case kind
       when "requirement" then "#{name} #{s['requirements'][name]['title']}"
+      when "outcome" then "outcome #{name.partition('.').last} of `#{name.partition('.').first}`"
       when "rule" then "#{name} #{s['rules'][name]['title']}"
       when "state" then "state machine `#{name}`"
       when "authorization" then "authorization for `#{name}`"
       else "performance budget `#{name}`"
       end
+    end
+
+    # The requirement of a coverage key ({} for other items).
+    def requirement_of(key)
+      feature, kind, name = key
+      kind == "requirement" ? feature_spec(feature)["requirements"][name] : {}
     end
 
     private

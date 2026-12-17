@@ -6,12 +6,6 @@
 
 namespace {{ package }} {
 
-class Events {
- public:
-  virtual ~Events() = default;
-  virtual void publish(const std::string& name) = 0;
-};
-
 struct GreetRequest {
   std::string name;
 };
@@ -33,7 +27,8 @@ class GreetingError : public std::runtime_error {
   Kind kind_;
 };
 
-/// Returns a greeting for a name; throws GreetingError.
-Greeting greet(const GreetRequest& request, Events* events = nullptr);
+/// Returns a greeting for a name, and adds the name to greetings.log in `directory`.
+/// Throws GreetingError.
+Greeting greet(const GreetRequest& request, const std::string& directory);
 
 }  // namespace {{ package }}

@@ -7,46 +7,14 @@ objects, and export the JSON Schema that editors use for autocomplete.
 
 from __future__ import annotations
 
+import re
 from typing import Annotated, Any, Literal
 
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
-from pydantic import (
-    BaseModel,
-    BeforeValidator,
-    ConfigDict,
-    Field,
-    StringConstraints,
-    WithJsonSchema,
-    model_validator,
-)
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-RequirementId = Annotated[str, StringConstraints(pattern=r"^FR-\d{3}$")]
-RuleId = Annotated[str, StringConstraints(pattern=r"^BR-\d{3}$")]
-ErrorId = Annotated[str, StringConstraints(pattern=r"^ERR-\d{3}$")]
-Name = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_]*$")]
-FeatureSlug = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]*$")]
-ErrorCode = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9_]*$")]
-
-
-def _as_list(value: Any) -> Any:
-    return [value] if isinstance(value, str) else value
-
-
-# A list of strings that may also be written as a single string in YAML.
-StringList = Annotated[
-    list[str],
-    BeforeValidator(_as_list),
-    Field(min_length=1),
-    WithJsonSchema(
-        {
-            "anyOf": [
-                {"type": "string"},
-                {"type": "array", "items": {"type": "string"}, "minItems": 1},
-            ]
-        }
-    ),
-]
+from .contracts import Contract, HttpContract
+from .files import ACTIONS
+from .types import ErrorCode, ErrorId, FeatureSlug, Name, RequirementId, RuleId, StringList
 
 
 class _Model(BaseModel):
@@ -86,6 +54,35 @@ class ExternalCall(_Model):
     )
 
 
+def _check_file_path(path: str) -> str:
+    if path.startswith("/") or ".." in path.split("/"):
+        raise ValueError(f"'{path}' must be in the directory of the project, or start with '~/'")
+    return path
+
+
+FilePath = Annotated[str, Field(min_length=1), AfterValidator(_check_file_path)]
+
+
+class FileEffects(_Model):
+    """Files that change. Each entry must match a file, and each file must match an entry.
+
+    Paths are relative to the directory of the project, or start with `~/` for the home
+    directory. `*` is a part of a name, and so is a placeholder such as `{day}`; `**` is
+    anything, also in directories below.
+    """
+
+    created: list[FilePath] = Field(default_factory=list)
+    changed: list[FilePath] = Field(default_factory=list)
+    deleted: list[FilePath] = Field(default_factory=list)
+
+    def globs(self) -> dict[str, list[str]]:
+        """The paths with `*` for each placeholder."""
+        return {
+            action: [re.sub(r"\{[^{}]+\}", "*", path) for path in getattr(self, action)]
+            for action in ACTIONS
+        }
+
+
 class SideEffects(_Model):
     """Observable effects beyond the return value. An empty object means: no side effects."""
 
@@ -104,6 +101,7 @@ class SideEffects(_Model):
         ),
     )
     external_calls: list[ExternalCall] = Field(default_factory=list)
+    files: FileEffects = Field(default_factory=FileEffects)
     cache_set: list[str] = Field(default_factory=list, description="Cache keys written.")
     cache_invalidated: list[str] = Field(
         default_factory=list, description="Cache keys invalidated."
@@ -130,6 +128,7 @@ class SideEffects(_Model):
             self.db
             or self.events
             or self.external_calls
+            or any(self.files.globs().values())
             or self.cache_set
             or self.cache_invalidated
         )
@@ -158,34 +157,6 @@ class Requirement(_Model):
         default=None, description="Omit if unspecified; use {} to state there are none."
     )
     errors: list[ErrorId] = Field(default_factory=list)
-
-
-class Contract(_Model):
-    """An interface: function, HTTP endpoint, event or CLI command."""
-
-    description: str
-    kind: Literal["function", "http", "event", "cli"] = "function"
-    target: str | None = Field(
-        default=None,
-        description="Where it lives, e.g. 'orders.service:place_order' or 'POST /orders'.",
-    )
-    input: dict[str, Any] = Field(description="JSON Schema, inline or {$ref: relative/path.json}.")
-    output: dict[str, Any] | None = Field(default=None, description="JSON Schema, inline or $ref.")
-    raises: list[ErrorId] = Field(default_factory=list)
-
-    @model_validator(mode="after")
-    def _check_schemas(self) -> Contract:
-        for label, schema in (("input", self.input), ("output", self.output)):
-            if schema is None:
-                continue
-            try:
-                Draft202012Validator.check_schema(schema)
-            except SchemaError as exc:
-                where = "/".join(map(str, exc.path)) or "<root>"
-                raise ValueError(
-                    f"{label} is not valid JSON Schema at {where}: {exc.message}"
-                ) from None
-        return self
 
 
 class BusinessRule(_Model):
@@ -349,6 +320,8 @@ class Spec(_Model):
         for name, contract in self.contracts.items():
             for error_id in contract.raises:
                 check_error(f"contracts.{name}.raises", error_id)
+            if isinstance(contract, HttpContract):
+                problems += self._status_problems(name, contract)
         for rid, rule in self.rules.items():
             for i, row in enumerate(rule.decision_table, start=1):
                 if row.get("error") is not None:
@@ -364,3 +337,27 @@ class Spec(_Model):
         if problems:
             raise ValueError("invalid references:\n  - " + "\n  - ".join(problems))
         return self
+
+    def role_contracts(self) -> list[str]:
+        """The contracts whose callers have roles: those that `authz` must allow or deny.
+
+        Messages, files and commands have no caller with a role, unless `authz` names them.
+        """
+        if not self.security.authz:
+            return []
+        named = {name for allowed in self.security.authz.values() for name in allowed}
+        return [
+            name
+            for name, contract in self.contracts.items()
+            if name in named or contract.kind not in ("cli", "event", "file")
+        ]
+
+    def _status_problems(self, name: str, contract: HttpContract) -> list[str]:
+        """An error that has an HTTP status belongs to the outcome with this status."""
+        return [
+            f"contracts.{name}.outcomes.{status} has {error_id}, whose http_status is {expected}"
+            for status, outcome in contract.outcomes.items()
+            for error_id in outcome.errors
+            if error_id in self.errors
+            and (expected := self.errors[error_id].http_status) not in (None, status)
+        ]

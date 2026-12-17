@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sdd"
-version = "0.1.0"
+version = "0.2.0"
 description = "Spec-driven development for 12 languages: YAML specs are the source of truth for docs and tests."
 readme = "README.md"
 license = "MIT-0"
@@ -19,8 +19,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+grpc = ["grpcio>=1.60", "grpcio-tools>=1.60"]  # tests of gRPC contracts
 dev = [
+  "sdd[grpc]",
   "pytest>=8",
+  "pytest-xdist>=3",
   "ruff>=0.5",
 ]
 

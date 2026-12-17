@@ -1,11 +1,20 @@
 # frozen_string_literal: true
 
+require_relative "observe"
+Sdd::Observe.start
+
 require "rspec/core"
 require_relative "../sdd"
 
+# The RSpec side of the runtime.
 module Sdd
+  # What the running example uses, for the bindings of a rule, which get none.
+  def self.context
+    Sdd::RSpec.context_of(::RSpec.current_example)
+  end
+
   # RSpec integration: examples generated from the specs, `spec:` tags, the
-  # `sdd_effects` / `sdd_contract` helpers, the coverage report and strict mode.
+  # `sdd_contract` / `sdd_interface` / `sdd_service` helpers, the coverage report and strict mode.
   #
   #   # spec/spec_helper.rb
   #   require "sdd/rspec"
@@ -15,22 +24,23 @@ module Sdd
   # `{feature}::{contract}[performance]` and `{feature}::{contract}[as-{role}]`
   # (`rspec -e "BR-001"` runs some of them).
   module RSpec
-    NO_EFFECTS = "checked after the test, which did not use sdd_effects"
-
-    # Available in every example.
+    # Available in every example (see Context).
     module Helpers
-      # The example's side-effect recorder; `verify` checks it against the requirement
-      # the example is tagged with.
-      def sdd_effects
-        @sdd_effects ||= Sdd::RSpec.effects_for(::RSpec.current_example)
+      def sdd_contract(name, **, &)
+        Sdd.context.contract(name, **, &)
       end
 
-      # A guard enforcing contract `name` ("greet" or "feature:greet"); the block is the
-      # implementation, called with the input.
-      def sdd_contract(name, &implementation)
-        Sdd::RSpec.contract_for(::RSpec.current_example, name, implementation)
+      def sdd_interface(name, **, &)
+        Sdd.context.interface(name, **, &)
+      end
+
+      def sdd_service(name)
+        Sdd.context.service(name)
       end
     end
+
+    # The Talk of one run of an example, and the Context that uses it.
+    Running = Struct.new(:talk, :context)
 
     class << self
       attr_reader :suite
@@ -42,6 +52,7 @@ module Sdd
       def setup(specs: ["spec"], strict: false, perf_runs: 30, root: Dir.pwd, document: nil)
         raise ConfigurationError, "Sdd::RSpec.setup was already called" if @suite
 
+        @paths = Array(specs).map { |path| File.expand_path(path.to_s, root) }
         @suite = Suite.new(load_index(specs, root, document), strict: strict, perf_runs: perf_runs)
         @links = nil
         Examples.define(@suite, caller)
@@ -49,32 +60,28 @@ module Sdd
         @suite
       end
 
-      def effects_for(example)
-        _, requirements, = link_of(example)
-        default = requirements.size == 1 ? requirements.first : nil
-        Effects.new(resolver: @suite.requirement_resolver, default: default)
+      def context_of(example)
+        running(example).context
       end
 
-      def contract_for(example, name, implementation)
-        _, _, feature, = link_of(example)
-        feature ||= example&.metadata&.dig(:sdd_feature)
-        @suite.contract(name, feature, implementation)
+      # What an example uses and says to `sdd test`, from its first hook to its last.
+      def running(example)
+        raise ConfigurationError, "sdd: use a contract or a service only while an example runs" if example.nil?
+
+        example.metadata[:sdd_running] ||= start(example)
       end
 
-      # After a requirement example that passed without calling `verify` or `assert_none`:
-      # check its side effects against each of its requirements that declares them.
-      def after_example(example, effects)
-        return unless passed_requirement_example?(example)
+      # An example that runs again (a retry) is a new test.
+      def before_example(example)
+        example.metadata.delete(:sdd_running) if example.metadata[:sdd_running]&.talk&.ended?
+      end
 
-        resolve = @suite.requirement_resolver
-        requirements = link_of(example)[1].map { |ref| resolve.call(ref) }
-        return if requirements.all? { |_, expected| expected.nil? }
+      # Ask what sdd saw. An example that did not pass keeps its own outcome.
+      def after_example(example)
+        problems = running(example).talk.finish
+        return if problems.empty? || example.exception || example.skipped?
 
-        if effects.nil?
-          Effects.auto_verify(Effects.new, requirements, NO_EFFECTS)
-        else
-          Effects.auto_verify(effects, requirements)
-        end
+        raise Failure, problems.join("\n"), example.metadata.values_at(:absolute_file_path, :line_number).join(":")
       end
 
       # Check references, then watch the run (called before the suite).
@@ -97,6 +104,11 @@ module Sdd
 
       private
 
+      def start(example)
+        talk = Talk.new(test: example.id, specs: @paths, requirements: link_of(example)[1])
+        Running.new(talk, Context.new(@suite.index, feature_of(example), talk))
+      end
+
       # The index from `sdd export <specs>`, or from `document:` (an already exported document).
       def load_index(specs, root, document)
         document ? Index.from_json(document) : Index.load(Array(specs).map(&:to_s), root: root)
@@ -107,12 +119,9 @@ module Sdd
           config.include Helpers
           config.backtrace_exclusion_patterns << /\A#{Regexp.escape(File.expand_path('..', __dir__))}/
           config.before(:suite) { Sdd::RSpec.before_suite }
-          config.after(:example) { |example| Sdd::RSpec.after_example(example, @sdd_effects) }
+          config.prepend_before(:example) { |example| Sdd::RSpec.before_example(example) }
+          config.append_after(:example) { |example| Sdd::RSpec.after_example(example) }
         end
-      end
-
-      def passed_requirement_example?(example)
-        !example.metadata[:spec].nil? && !(example.exception || example.skipped? || example.pending?)
       end
 
       # Link a tagged example to its spec items; returns the problems found.
@@ -129,12 +138,14 @@ module Sdd
       end
 
       def link_of(example)
-        return [[], [], nil, []] if example.nil?
-
         refs = example.metadata[:spec]
         return [[], [], nil, []] if refs.nil?
 
         (@links && @links[example.id]) || @suite.link(refs)
+      end
+
+      def feature_of(example)
+        link_of(example)[2] || example.metadata[:sdd_feature]
       end
 
       def covers_of(example)
@@ -158,13 +169,13 @@ module Sdd
         example = group.it(example_case.name, sdd_covers: example_case.covers, caller: location) do
           reason = example_case.skip_reason.call
           skip(reason) if reason
-          Examples.run(example_case, location)
+          Examples.run(example_case, Sdd::RSpec.running(::RSpec.current_example), location)
         end
         example.metadata[:full_description] = example_case.full_name
       end
 
-      def run(example_case, location)
-        example_case.body.call
+      def run(example_case, running, location)
+        example_case.body.call(running.context, running.talk)
       rescue Failure => e
         # Point at the setup call rather than inside the runtime.
         e.set_backtrace(location)
@@ -194,7 +205,10 @@ module Sdd
       private
 
       def results
-        @run.map { |example| [@covers.call(example), status_of(example), example.execution_result.pending_message] }
+        @run.map do |example|
+          Coverage::Result.new(@covers.call(example), status_of(example), example.execution_result.pending_message,
+                               example.metadata[:sdd_running]&.talk)
+        end
       end
 
       def status_of(example)

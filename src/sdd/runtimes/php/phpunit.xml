@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- The runtime's own tests: `composer install && vendor/bin/phpunit` (needs the sdd CLI). -->
+<!-- The runtime's own tests: `sdd test` runs vendor/bin/phpunit, after `composer install`. -->
 <phpunit xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:noNamespaceSchemaLocation="vendor/phpunit/phpunit/phpunit.xsd"
          bootstrap="vendor/autoload.php"

@@ -4,8 +4,9 @@ This project uses spec-driven development with sdd. The specs in `spec/` are the
 and the test suite enforces them.
 
 sdd {{ sdd_version }} is vendored in `vendor/sdd/` (the CLI, and the JavaScript runtime in
-`vendor/sdd/src/sdd/runtimes/javascript`): the project depends on nothing outside itself. The
-devcontainer installs the CLI; elsewhere, run `pip install ./vendor/sdd` (Python 3.11+).
+`vendor/sdd/src/sdd/runtimes/javascript`): the project depends on no copy of sdd outside itself.
+The devcontainer installs the CLI; elsewhere, run `pip install ./vendor/sdd` (Python 3.11+) and
+`npm install`.
 
 ## Getting started
 
@@ -13,7 +14,7 @@ Open the folder in VS Code and choose **Reopen in Container**. Then:
 
 ```bash
 npm test                              # check the code against the specs (every spec item needs a passing test)
-sdd new <feature-name> -d spec        # start a new feature spec
+sdd new <feature-name> --kind <kind> -d spec  # start a new feature spec
 sdd validate spec                     # check the specs
 sdd context spec/<file> FR-001        # the part of a spec needed for one task
 sdd render spec -o docs/spec          # human-readable docs

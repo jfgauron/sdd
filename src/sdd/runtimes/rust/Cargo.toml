@@ -1,15 +1,17 @@
 [package]
 name = "sdd"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT-0"
-description = "Rust runtime for sdd specs: generated tests, effects recorder, contract guard, coverage."
+description = "Rust runtime for sdd specs: generated tests, contract guards, coverage."
 publish = false
 
 [dependencies]
 indexmap = { version = "2", features = ["serde"] }
 jsonschema = { version = "0.66", default-features = false }
 libtest-mimic = "0.8"
-regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+tempfile = "3"

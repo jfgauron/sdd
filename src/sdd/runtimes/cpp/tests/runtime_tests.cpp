@@ -1,12 +1,13 @@
-// End-to-end tests of the runner on tests/fixtures/calc.spec.yaml (read through
-// `sdd export`, so the sdd CLI must be installed). Each scenario runs in its own
-// process (calc_scenarios.cpp): GoogleTest runs once per process.
+// End-to-end tests of the runner on the specs of tests/fixtures (read through
+// `sdd export`, so the sdd CLI must be installed). Run them with `sdd test`. Each scenario
+// runs in its own process (calc_scenarios.cpp): GoogleTest runs once per process.
 
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 
 #include <cstdio>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -17,9 +18,11 @@ struct Process {
   bool has(const std::string& text) const { return output.find(text) != std::string::npos; }
 };
 
-Process scenario(const std::string& name, const std::string& args = "") {
-  std::string command = std::string("cd '") + RUNTIME_DIR + "' && '" + CALC_SCENARIOS + "' " +
-                        name + " " + args + " 2>&1";
+/// `settings` are arguments of env.
+Process scenario(const std::string& name, const std::string& args = "",
+                 const std::string& settings = "") {
+  std::string command = std::string("cd '") + RUNTIME_DIR + "' && env " + settings + " '" +
+                        CALC_SCENARIOS + "' " + name + " " + args + " 2>&1";
   Process run{-1, ""};
   FILE* pipe = popen(command.c_str(), "r");
   if (!pipe) return run;
@@ -37,15 +40,14 @@ Process scenario(const std::string& name, const std::string& args = "") {
 TEST(Runner, EverythingPassesAndIsCovered) {
   Process run = scenario("complete");
   EXPECT_EQ(run.status, 0) << run.output;
-  // 2 tests + 4 rows + 2 states + 1 performance + 2 authorization cells
-  EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=0 outcomes=11");
-  EXPECT_OUTPUT(run, "calc: 6/6 spec items covered");
+  // 1 test + 4 rows + 2 states + 1 performance + 2 authorization cells
+  EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=0 outcomes=10");
+  EXPECT_OUTPUT(run, "calc: 5/5 spec items covered");
   EXPECT_OUTPUT(run, "[       OK ] calc.BR-001[1]");
   EXPECT_OUTPUT(run, "[       OK ] calc.door[closed]");
   EXPECT_OUTPUT(run, "[       OK ] calc.add[performance]");
   EXPECT_OUTPUT(run, "[       OK ] calc.add[as-guest]");
   EXPECT_OUTPUT(run, "[       OK ] calc.add_numbers");
-  EXPECT_OUTPUT(run, "[       OK ] calc.add_quietly");
 }
 
 TEST(Runner, WrongRuleOutputIsReported) {
@@ -69,48 +71,75 @@ TEST(Runner, ForbiddenTransitionAcceptedFails) {
   EXPECT_OUTPUT(run, "closed -> closed is forbidden but was accepted");
 }
 
-TEST(Runner, UndeclaredSideEffectFails) {
-  Process run = scenario("undeclared_side_effect");
-  EXPECT_OUTPUT(run, "#outcome calc.add failed");
-  EXPECT_OUTPUT(run, "side effects do not match FR-001");
-  EXPECT_OUTPUT(run, "undeclared event `Oops`");
-}
-
-const char* const AUTO_CHECKED =
-    "side effects do not match FR-001 (checked after the test, which did not call verify() or "
-    "assert_none()):\n";
-
-TEST(Runner, UnverifiedTestPassesWhenEffectsMatch) {
-  Process run = scenario("unverified_matching");
-  EXPECT_OUTPUT(run, "#outcome calc.add passed");
-}
-
-TEST(Runner, UnverifiedTestIsCheckedWhenItEnds) {
-  Process run = scenario("unverified_mismatch");
-  EXPECT_OUTPUT(run, "#outcome calc.add failed");
-  EXPECT_OUTPUT(run, std::string(AUTO_CHECKED) + "  - event `Added`: expected 1, emitted 2");
-
-  run = scenario("unverified_missing");
-  EXPECT_OUTPUT(run, "#outcome calc.add failed");
-  EXPECT_OUTPUT(run, std::string(AUTO_CHECKED) +
-                         "  - expected event `Added`, not emitted\n  - undeclared event `Oops`");
-}
-
-TEST(Runner, AssertNoneReplacesTheAutomaticCheck) {
-  Process run = scenario("assert_none_replaces_the_check");
-  EXPECT_OUTPUT(run, "#outcome calc.add passed");
+TEST(Runner, SideEffectsThatAreNotDeclaredFail) {
+  const std::pair<const char*, const char*> cases[] = {
+      {"undeclared_side_effect",
+       "side effects do not match FR-001:\n  - undeclared created file `oops`"},
+      {"side_effect_that_does_not_happen", "expected created file `added.log`, none"},
+      {"side_effect_before_an_exception", "created file `oops`"},
+  };
+  for (const auto& [name, told] : cases) {
+    Process run = scenario(name);
+    EXPECT_OUTPUT(run, "#outcome calc.add failed");
+    EXPECT_OUTPUT(run, told);
+  }
 }
 
 TEST(Runner, FailingTestKeepsItsOwnFailure) {
   Process run = scenario("own_failure_is_kept");
   EXPECT_OUTPUT(run, "#outcome calc.add failed");
   EXPECT_OUTPUT(run, "own failure");
-  EXPECT_FALSE(run.has("checked after the test")) << run.output;
+  EXPECT_FALSE(run.has("added.log")) << run.output;
 }
 
-TEST(Runner, RequirementWithoutSideEffectsIsNotChecked) {
-  Process run = scenario("unspecified_side_effects_are_not_checked");
-  EXPECT_OUTPUT(run, "#outcome calc.add_quietly passed");
+TEST(Runner, WithoutASessionSideEffectsAreUnproven) {
+  const std::string line = "#coverage FR-001 Add numbers | unproven | its side effects are not ";
+  Process run = scenario("complete", "", "-u SDD_SESSION -u SDD_UNSEEN");
+  EXPECT_EQ(run.status, 1);
+  EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=1 outcomes=10");
+  EXPECT_OUTPUT(run, line + "proven: run the tests with `sdd test`: nobody saw what this test did");
+  run = scenario("complete", "", "-u SDD_SESSION SDD_UNSEEN='no strace'");
+  EXPECT_OUTPUT(run, line + "proven: no strace");
+}
+
+TEST(Jobs, RunTestsAtTheSameTime) {
+  for (const char* args : {"--jobs 4", "--jobs=2"}) {
+    Process run = scenario("together", args);
+    EXPECT_EQ(run.status, 0) << run.output;
+    EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=0 outcomes=20");
+    EXPECT_OUTPUT(run, "#coverage FR-001 Add numbers | passed | 11 test(s)");
+    EXPECT_OUTPUT(run, "calc: 5/5 spec items covered");
+  }
+}
+
+TEST(Jobs, OutcomesAreThoseOfTheTests) {
+  Process run = scenario("undeclared_side_effect", "--jobs 3");
+  EXPECT_EQ(run.status, 1);
+  EXPECT_OUTPUT(run, "#report tests_failed=1 strict_failed=0 outcomes=10");
+  EXPECT_OUTPUT(run, "undeclared created file `oops`");
+  EXPECT_OUTPUT(run, "#outcome calc.BR-001[1] passed");
+  run = scenario("missing_binding", "--jobs 3");
+  EXPECT_OUTPUT(run, "#outcome calc.door[open] skipped");
+  run = scenario("complete", "--jobs 3", "-u SDD_SESSION -u SDD_UNSEEN");
+  EXPECT_OUTPUT(run, "#coverage FR-001 Add numbers | unproven | its side effects");
+  run = scenario("interfaces", "--jobs 3");
+  EXPECT_OUTPUT(run, "tool: 11/11 spec items covered");
+}
+
+TEST(Jobs, ATestThatEndsItsProcessFails) {
+  Process run = scenario("crash", "--jobs 2");
+  EXPECT_OUTPUT(run, "#report tests_failed=1 strict_failed=0 outcomes=10");
+  EXPECT_OUTPUT(run, "the process of this test ended before the test: signal Killed");
+  EXPECT_OUTPUT(run, "#outcome calc.add failed");
+  EXPECT_OUTPUT(run, "#outcome calc.add[as-guest] passed");
+}
+
+TEST(Jobs, OtherValuesAreRefused) {
+  for (const char* args : {"--jobs", "--jobs 0", "--jobs=x", "--jobs 2 --gtest_repeat=2"}) {
+    Process run = scenario("complete", args);
+    EXPECT_EQ(run.status, 2) << run.output;
+    EXPECT_OUTPUT(run, "#config-error --jobs ");
+  }
 }
 
 TEST(Runner, ContractInputIsValidated) {
@@ -118,6 +147,11 @@ TEST(Runner, ContractInputIsValidated) {
   EXPECT_OUTPUT(run, "#outcome calc.add failed");
   EXPECT_OUTPUT(run, "add input violates its schema");
   EXPECT_OUTPUT(run, "b:");
+}
+
+TEST(Runner, ContractOutputIsValidated) {
+  Process run = scenario("contract_output_is_validated");
+  EXPECT_OUTPUT(run, "add output violates its schema");
 }
 
 TEST(Runner, UndeclaredErrorFails) {
@@ -150,7 +184,13 @@ TEST(Runner, RefusedCallWithSideEffectsFails) {
   Process run = scenario("refused_call_with_side_effects");
   EXPECT_OUTPUT(run, "#outcome calc.add[as-guest] failed");
   EXPECT_OUTPUT(run, "refused call had side effects");
-  EXPECT_OUTPUT(run, "undeclared event `Audit`");
+  EXPECT_OUTPUT(run, "undeclared created file `audit`");
+}
+
+TEST(Runner, RefusedCallThatNobodySawFails) {
+  Process run = scenario("refused_call_that_nobody_saw");
+  EXPECT_OUTPUT(run, "#outcome calc.add[as-guest] failed");
+  EXPECT_OUTPUT(run, "nobody saw what the refused call of `add` did");
 }
 
 TEST(Runner, UnknownTestIdIsAConfigurationError) {
@@ -171,7 +211,7 @@ TEST(Runner, MissingRequirementTestFailsStrictMode) {
   EXPECT_EQ(run.status, 1);
   EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=1");
   EXPECT_OUTPUT(run, "#coverage FR-001 Add numbers | missing |");
-  EXPECT_OUTPUT(run, "calc: 4/6 spec items covered");
+  EXPECT_OUTPUT(run, "calc: 4/5 spec items covered");
   EXPECT_OUTPUT(run, "strict: some spec items are not covered by a passing test");
 }
 
@@ -197,16 +237,62 @@ TEST(Runner, MissingBindingIsSkippedAndReported) {
 }
 
 TEST(Runner, SddExportFailureIsAConfigurationError) {
-  Process missing{-1, ""};
-  std::string command = std::string("cd '") + RUNTIME_DIR + "' && SDD_BIN=no-such-sdd '" +
-                        CALC_SCENARIOS + "' complete 2>&1";
-  FILE* pipe = popen(command.c_str(), "r");
-  char buffer[4096];
-  size_t n;
-  while ((n = fread(buffer, 1, sizeof buffer, pipe)) > 0) missing.output.append(buffer, n);
-  missing.status = WEXITSTATUS(pclose(pipe));
-  EXPECT_EQ(missing.status, 2);
-  EXPECT_OUTPUT(missing, "cannot run `no-such-sdd export`");
+  Process run = scenario("complete", "", "SDD_BIN=no-such-sdd");
+  EXPECT_EQ(run.status, 2);
+  EXPECT_OUTPUT(run, "cannot run `no-such-sdd export`");
+}
+
+// --- interfaces (tests/fixtures/interfaces) ---
+
+TEST(Interface, IsUsedAndCovered) {
+  Process run = scenario("interfaces");
+  EXPECT_EQ(run.status, 0) << run.output;
+  EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=0 outcomes=6");
+  EXPECT_OUTPUT(run, "tool: 11/11 spec items covered");
+}
+
+TEST(Interface, WorksWithoutASession) {
+  Process run = scenario("interfaces", "", "-u SDD_SESSION -u SDD_UNSEEN");
+  EXPECT_OUTPUT(run, "#report tests_failed=0 strict_failed=1 outcomes=6");
+  EXPECT_OUTPUT(run, "tool: 10/11 spec items covered");
+  EXPECT_OUTPUT(run, "#coverage FR-003 Keep a log | unproven | its side effects are not proven");
+}
+
+TEST(Interface, ServicesAreAnsweredAndRead) {
+  Process run = scenario("service");
+  EXPECT_OUTPUT(run, "#outcome tool.charges passed");
+}
+
+TEST(Interface, OutcomesThatNoPassingTestSawAreMissing) {
+  Process run = scenario("unseen_outcomes");
+  EXPECT_OUTPUT(run, "`greet`: expected 0, got outcome 2");
+  EXPECT_OUTPUT(run,
+                "#coverage FR-001 Greet someone | unproven | no passing test of it used `greet` "
+                "through sdd\n");
+  EXPECT_OUTPUT(run, "#coverage outcome 2 of `greet` | missing | no passing test saw it\n");
+  EXPECT_OUTPUT(run, "#coverage outcome 0 of `greet` | passed | 1 test(s)\n");
+}
+
+TEST(Interface, ThatBreaksItsContractFails) {
+  const std::pair<const char*, const char*> cases[] = {
+      {"undeclared_outcome", "gave the outcome 3, which the contract does not declare"},
+      {"outcome_not_as_declared", "stdout does not match"},
+      {"interface_as_a_function", "is a cli interface"},
+      {"no_receiver", "give the code that reads the event with receive"},
+      {"swallowed_problem", "gave the outcome 3, which the contract does not declare"},
+      {"function_as_an_interface", "is a function: use contract(\"add\")"},
+      {"guard_failure_in_authorization", "sdd uses the real one, not a function"},
+      {"missing_file", "expected created file `log/*.txt`, none"},
+      {"receiver_that_crashes", "boom"},
+      {"missing_file", "expected created file `log/*.txt`, none"},
+      {"unchecked_answer", "`greet` was used, but its outcome was never checked: add .expect(...)"},
+      {"unknown_service", "printer"},
+  };
+  for (const auto& [name, told] : cases) {
+    Process run = scenario(name);
+    EXPECT_EQ(run.status, 1) << name;
+    EXPECT_OUTPUT(run, told);
+  }
 }
 
 }  // namespace

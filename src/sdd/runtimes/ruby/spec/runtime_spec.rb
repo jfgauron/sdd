@@ -8,9 +8,9 @@ RSpec.describe "the sdd RSpec runtime" do
   it "passes and covers everything" do
     result = run_scenario(*Scenario::ALL)
     expect(result).to be_success, result.output
-    expect(result.output).to include("calc: 6/6 spec items covered")
-    # 2 tests + 4 rows + 2 states + 1 performance + 2 authorization cells
-    expect(result.examples.size).to eq(11)
+    expect(result.output).to include("calc: 5/5 spec items covered")
+    # 1 test + 4 rows + 2 states + 1 performance + 2 authorization cells
+    expect(result.examples.size).to eq(10)
     expect(result.examples.map { |e| e["status"] }.uniq).to eq(["passed"])
     expect(result.examples.map { |e| e["full_description"] }).to include(
       "calc::BR-001[1]", "calc::door[closed]", "calc::door[open]", "calc::add[performance]",
@@ -37,102 +37,114 @@ RSpec.describe "the sdd RSpec runtime" do
     expect(message).to include("closed -> closed is forbidden but was accepted")
   end
 
+  # Runs an example of FR-001 with this code.
+  def run_adds(code, *more, **)
+    test = "RSpec.describe('add') { it('adds', spec: 'FR-001') { #{code} } }"
+    run_scenario(test, *more, *without(Scenario::TEST), **)
+  end
+
   it "fails undeclared side effects" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "records", spec: "FR-001" do
-          sdd_effects.event("Added")
-          sdd_effects.event("Oops")
-          sdd_effects.verify
-        end
+    message = run_adds(<<~RUBY).failure("add adds")
+      add_in_directory(Sdd.context) do |a, b, dir|
+        File.write(File.join(dir, "oops"), "x")
+        add(a, b, directory: dir)
       end
     RUBY
-    message = run_scenario(test, *without(Scenario::TEST)).failure("add records")
-    expect(message).to include("undeclared event `Oops`")
+    expect(message).to eq("side effects do not match FR-001:\n  - undeclared created file `oops`")
   end
 
-  it "fails an event emitted more often than declared" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "emits twice", spec: "FR-001" do
-          sdd_effects.event("Added").event("Added")
-          sdd_effects.verify
-        end
-      end
-    RUBY
-    message = run_scenario(test, *without(Scenario::TEST)).failure("add emits twice")
-    expect(message).to eq("side effects do not match FR-001:\n  - event `Added`: expected 1, emitted 2")
+  it "fails a declared side effect that does not happen" do
+    message = run_adds("add_in_directory(Sdd.context) { 3 }").failure("add adds")
+    expect(message).to include("expected created file `added.log`, none")
   end
 
-  it "verifies a requirement test that does not verify when its effects match" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "adds", spec: "FR-001" do
-          add(1, 2, events: sdd_effects)
+  it "sees the side effects of a function that raises" do
+    message = run_adds(<<~RUBY).failure("add adds")
+      Dir.mktmpdir do |dir|
+        guard = sdd_contract("add", directory: dir) do
+          File.write(File.join(dir, "oops"), "x")
+          raise CalcError, "TOO_BIG"
         end
+        guard.expect_error("ERR-001", a: 1000, b: 1)
       end
     RUBY
-    result = run_scenario(test, *without(Scenario::TEST))
-    expect(result.example("add adds")["status"]).to eq("passed"), result.output
+    expect(message).to include("undeclared created file `oops`")
   end
 
-  it "fails a requirement test that does not verify when its effects do not match" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "adds", spec: "FR-001" do
-          sdd_effects.event("Oops")
-        end
-      end
-    RUBY
-    message = run_scenario(test, *without(Scenario::TEST)).failure("add adds")
-    expect(message).to eq(
-      "side effects do not match FR-001 (checked after the test, which did not call verify or " \
-      "assert_none):\n  - expected event `Added`, not emitted\n  - undeclared event `Oops`"
+  it "does not prove side effects without a session" do
+    result = run_scenario(*Scenario::ALL, env: { "SDD_SESSION" => nil, "SDD_UNSEEN" => "nobody saw it" })
+    expect(result).not_to be_success
+    expect(result.examples.map { |e| e["status"] }.uniq).to eq(["passed"])
+    expect(result.output).to include(
+      "unproven FR-001 Add numbers  (its side effects are not proven: nobody saw it)"
     )
   end
 
-  it "checks a requirement test that never uses sdd_effects" do
-    test = 'RSpec.describe("add") { it("adds", spec: "FR-001") { add(1, 2) } }'
-    message = run_scenario(test, *without(Scenario::TEST)).failure("add adds")
-    expect(message).to include("FR-001 (checked after the test, which did not use sdd_effects)")
+  it "tells apart processes that run at the same time" do
+    results = Array.new(6) { Thread.new { run_scenario(*Scenario::ALL) } }.map(&:value)
+    results.each { |result| expect(result).to be_success, result.output }
   end
 
-  it "lets assert_none replace the automatic check" do
-    test = <<~RUBY
+  it "knows the example of a context that another thread uses" do
+    result = run_adds(<<~RUBY)
+      ctx = Sdd.context
+      Thread.new { add_in_directory(ctx) { |a, b, dir| add(a, b, directory: dir) } }.join
+    RUBY
+    expect(result).to be_success, result.output
+  end
+
+  it "asks nothing of sdd after the end of an example" do
+    result = run_scenario(<<~RUBY, *Scenario::ALL)
       RSpec.describe "add" do
-        it "refuses", spec: "FR-001" do
-          sdd_contract("add") { |i| add(i[:a], i[:b], events: sdd_effects) }.expect_error("ERR-001", a: 1000, b: 1)
-          sdd_effects.assert_none
+        around do |example|
+          example.run
+          add_in_directory(Sdd.context) { 3 }
         end
+        it("adds", spec: "FR-001") { add_in_directory(Sdd.context) { |a, b, dir| add(a, b, directory: dir) } }
       end
     RUBY
-    result = run_scenario(test, *without(Scenario::TEST))
-    expect(result.example("add refuses")["status"]).to eq("passed"), result.output
+    expect(result.failure("add adds")).to include("after the end of the test")
+    expect(result.example("calc adds numbers")["status"]).to eq("passed")
+  end
+
+  it "starts again when an example runs again" do
+    result = run_adds(<<~RUBY, <<~MORE)
+      add_in_directory(Sdd.context) do |a, b, dir|
+        File.write(File.join(dir, "oops"), "x") if ($runs += 1) == 1
+        add(a, b, directory: dir)
+      end
+    RUBY
+      $runs = 0
+      RSpec.configure do |config|
+        config.around do |example|
+          example.run
+          next unless example.exception && $runs == 1
+
+          example.example.instance_variable_set(:@exception, nil)
+          example.run
+        end
+      end
+    MORE
+    expect(result).to be_success, result.output
+  end
+
+  it "finishes its requests when the test is interrupted" do
+    result = run_adds(<<~RUBY)
+      require "timeout"
+      200.times do |n|
+        Timeout.timeout(0.0001 * ((n % 50) + 1)) { sdd_contract("add") { 3 }.call(a: 1, b: 2) }
+      rescue Timeout::Error
+        nil
+      end
+      add_in_directory(Sdd.context) { |a, b, dir| add(a, b, directory: dir) }
+    RUBY
+    expect(result).to be_success, result.output
+    expect(Dir.glob(File.join(ENV.fetch("SDD_SESSION"), "*", "claimed"))).to be_empty
   end
 
   it "keeps the failure of a test that fails on its own" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "fails", spec: "FR-001" do
-          sdd_effects.event("Oops")
-          raise "boom"
-        end
-      end
-    RUBY
-    message = run_scenario(test, *without(Scenario::TEST)).failure("add fails")
+    message = run_adds('add_in_directory(Sdd.context) { 3 }; raise "boom"').failure("add adds")
     expect(message).to eq("boom")
-  end
-
-  it "does not check a requirement without side_effects" do
-    test = <<~RUBY
-      RSpec.describe "add" do
-        it "adds", spec: "FR-002" do
-          sdd_effects.event("Anything")
-        end
-      end
-    RUBY
-    result = run_scenario(test, *Scenario::ALL)
-    expect(result.example("add adds")["status"]).to eq("passed"), result.output
   end
 
   it "validates contract inputs" do
@@ -175,7 +187,7 @@ RSpec.describe "the sdd RSpec runtime" do
   end
 
   it "fails a forbidden role that gets through" do
-    authz = 'Sdd.authorization("add") { |_role, effects| add(1, 2, events: effects) }'
+    authz = 'Sdd.authorization("add") { |_role, ctx| add_in_directory(ctx) { |a, b| add(a, b) } }'
     message = run_scenario(authz, *without(Scenario::AUTHZ)).failure("calc::add[as-guest]")
     expect(message).to include(
       "role `guest` may not call `add`, but the call succeeded (expected ERR-003 (FORBIDDEN))"
@@ -184,14 +196,22 @@ RSpec.describe "the sdd RSpec runtime" do
 
   it "fails a refused call with side effects" do
     authz = <<~RUBY
-      Sdd.authorization("add") do |role, effects|
-        effects.event("Audit")
-        add(1, 2, role: role)
+      Sdd.authorization("add") do |role, ctx|
+        add_in_directory(ctx) do |a, b, dir|
+          File.write(File.join(dir, "audit"), "x")
+          add(a, b, directory: dir, role: role)
+        end
       end
     RUBY
     message = run_scenario(authz, *without(Scenario::AUTHZ)).failure("calc::add[as-guest]")
     expect(message).to include("refused call had side effects")
-    expect(message).to include("undeclared event `Audit`")
+    expect(message).to include("undeclared created file `audit`")
+  end
+
+  it "fails a refused call that nobody saw" do
+    authz = 'Sdd.authorization("add") { |role| add(1, 2, role: role) }'
+    message = run_scenario(authz, *without(Scenario::AUTHZ)).failure("calc::add[as-guest]")
+    expect(message).to include("nobody saw what the refused call of `add` did")
   end
 
   it "rejects tags naming unknown spec items" do
@@ -211,7 +231,7 @@ RSpec.describe "the sdd RSpec runtime" do
     result = run_scenario(*without(Scenario::TEST))
     expect(result).not_to be_success
     expect(result.examples.map { |e| e["status"] }.uniq).to eq(["passed"])
-    expect(result.output).to include("calc: 4/6 spec items covered")
+    expect(result.output).to include("calc: 4/5 spec items covered")
     expect(result.output).to match(/^  missing  FR-001 Add numbers  \(no example tagged spec: "FR-001"\)$/)
     expect(result.output).to include("strict: some spec items are not covered by a passing test")
   end
@@ -239,91 +259,10 @@ RSpec.describe "the sdd RSpec runtime" do
   end
 end
 
-RSpec.describe Sdd::Effects do
-  let(:expected) do
-    {
-      "db" => { "orders" => 1, "carts" => "emptied" },
-      "events" => [{ "name" => "OrderPlaced", "count" => 1 }],
-      "external_calls" => [{ "service" => "inventory", "operation" => "reserve", "count" => nil }],
-      "cache_set" => [],
-      "cache_invalidated" => ["cart:{customer_id}"]
-    }
-  end
-
-  it "accepts matching effects" do
-    effects = described_class.new
-    effects.db("orders", 1).db("carts", "emptied").event("OrderPlaced")
-    effects.call("inventory", "reserve").call("inventory", "reserve").cache_invalidated("cart:42")
-    expect(described_class.compare(expected, effects)).to eq([])
-  end
-
-  it "reports missing, wrong and undeclared effects" do
-    effects = described_class.new
-    effects.db("orders", 2).db("audit", 1).call("mailer", "send")
-    effects.cache_invalidated("cart:1").cache_invalidated("session:1")
-    expect(described_class.compare(expected, effects)).to include(
-      "`orders`: expected +1 rows, recorded +2",
-      "expected a change to `carts` (emptied), none recorded",
-      "undeclared change to `audit`: 1",
-      "expected event `OrderPlaced`, not emitted",
-      "expected external call `inventory.reserve`, not made",
-      "undeclared external call `mailer.send`",
-      "undeclared cache invalidation `session:1`"
-    )
-  end
-
-  it "checks event and call counts" do
-    declared = {
-      "events" => [{ "name" => "Shipped", "count" => 2 }, { "name" => "Logged", "count" => nil }],
-      "external_calls" => [
-        { "service" => "mailer", "operation" => "send", "count" => 1 },
-        { "service" => "billing", "operation" => "charge", "count" => 2 }
-      ]
-    }
-    effects = described_class.new.event("Shipped").event("Shipped").event("Logged").event("Logged")
-    effects.call("mailer", "send").call("billing", "charge").call("billing", "charge")
-    expect(described_class.compare(declared, effects)).to eq([])
-
-    effects = described_class.new.event("Shipped").event("Shipped").event("Shipped").event("Extra")
-    effects.call("mailer", "send").call("mailer", "send").call("other", "op").call("other", "op")
-    expect(described_class.compare(declared, effects)).to eq(
-      [
-        "event `Shipped`: expected 2, emitted 3",
-        "expected event `Logged`, not emitted",
-        "undeclared event `Extra`",
-        "expected external call `billing.charge`, not made",
-        "external call `mailer.send`: expected 1, made 2",
-        "undeclared external call `other.op`"
-      ]
-    )
-  end
-
-  it "remembers that verify or assert_none was called, across clear" do
-    effects = described_class.new
-    expect(effects).not_to be_verified
-    effects.assert_none
-    effects.clear
-    expect(effects).to be_verified
-    expect { described_class.auto_verify(effects.event("Oops"), [["FR-001", {}]]) }.not_to raise_error
-  end
-
-  it "clears and asserts nothing was recorded" do
-    effects = described_class.new.event("Seen")
-    expect(effects).not_to be_empty
-    expect { effects.assert_none }.to raise_error(Sdd::Failure, /undeclared event `Seen`/)
-    effects.clear
-    expect(effects.assert_none).to be(true)
-  end
-
-  it "needs a requirement to verify against" do
-    expect { described_class.new.verify }.to raise_error(Sdd::Failure, /verify needs a requirement/)
-  end
-end
-
 RSpec.describe Sdd::Index do
   it "rejects spec documents of another version" do
     expect { described_class.from_json('{"sdd_ir": 1, "specs": []}') }.to raise_error(
-      Sdd::ConfigurationError, /spec document version 1 is not supported \(expected 2\)/
+      Sdd::ConfigurationError, /spec document version 1 is not supported \(expected 4\)/
     )
   end
 end

@@ -8,17 +8,21 @@ namespace {{ pascal }};
 final class Greeting
 {
     /**
+     * Greets someone, and adds the name to greetings.log in `$directory`.
+     *
      * @param array{name: string} $request
      * @return array{message: string}
      * @throws GreetingError EMPTY_NAME when the name is blank
      */
-    public static function greet(array $request, ?Events $events = null): array
+    public static function greet(array $request, string $directory): array
     {
         $name = trim($request['name']);
         if ($name === '') {
             throw new GreetingError('EMPTY_NAME', 'the name is empty');
         }
-        $events?->publish('Greeted');
+        if (file_put_contents("{$directory}/greetings.log", "{$name}\n", FILE_APPEND) === false) {
+            throw new \RuntimeException("cannot write greetings.log in {$directory}");
+        }
         return ['message' => "Hello, {$name}!"];
     }
 }

@@ -13,12 +13,12 @@ module {{ pascal }}
       end
     end
 
-    # `events` is anything with `publish(name)`.
-    def self.greet(name, events: nil)
+    # Greets someone, and adds the name to greetings.log in `directory`.
+    def self.greet(name, directory)
       name = name.strip
       raise Error.new("EMPTY_NAME", "the name is empty") if name.empty?
 
-      events&.publish("Greeted")
+      File.write(File.join(directory, "greetings.log"), "#{name}\n", mode: "a")
       { message: "Hello, #{name}!" }
     end
   end

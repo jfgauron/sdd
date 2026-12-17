@@ -6,10 +6,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .context import known_ids
+from .contracts import outcome_names
 from .loader import SpecError
 from .model import Spec
 
-# (feature, kind, name); kind is requirement | rule | state | performance | authorization
+# (feature, kind, name); kind is requirement | outcome | rule | state | performance |
+# authorization. The name of an outcome is "<contract>.<outcome>".
 CoverageKey = tuple[str, str, str]
 
 
@@ -71,11 +73,15 @@ class SpecIndex:
         keys: list[CoverageKey] = []
         for feature, spec in self.specs.items():
             keys += [(feature, "requirement", rid) for rid in spec.requirements]
+            keys += [
+                (feature, "outcome", f"{name}.{outcome}")
+                for name, contract in spec.contracts.items()
+                for outcome in outcome_names(contract)
+            ]
             keys += [(feature, "rule", rid) for rid in spec.rules]
             keys += [(feature, "state", name) for name in spec.states]
             keys += [(feature, "performance", name) for name in spec.performance]
-            if spec.security.authz:
-                keys += [(feature, "authorization", name) for name in spec.contracts]
+            keys += [(feature, "authorization", name) for name in spec.role_contracts()]
         return keys
 
     def label(self, key: CoverageKey) -> str:
@@ -83,6 +89,9 @@ class SpecIndex:
         spec = self.specs[feature]
         if kind == "requirement":
             return f"{name} {spec.requirements[name].title}"
+        if kind == "outcome":
+            contract, outcome = name.split(".", 1)
+            return f"outcome {outcome} of `{contract}`"
         if kind == "rule":
             return f"{name} {spec.rules[name].title}"
         if kind == "state":

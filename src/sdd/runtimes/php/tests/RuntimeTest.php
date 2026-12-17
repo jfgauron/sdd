@@ -6,7 +6,6 @@ namespace Sdd\Tests;
 
 use PHPUnit\Framework\TestCase;
 use Sdd\ConfigurationError;
-use Sdd\Effects;
 use Sdd\Outcome;
 use Sdd\Report;
 use Sdd\Runner;
@@ -14,7 +13,7 @@ use Sdd\TestContext;
 
 /**
  * End-to-end tests of the runner on tests/fixtures/calc.spec.yaml (read through
- * `sdd export`, so the sdd CLI must be installed).
+ * `sdd export`, so the sdd CLI must be installed). Run them with `sdd test -- vendor/bin/phpunit`.
  */
 final class RuntimeTest extends TestCase
 {
@@ -22,7 +21,7 @@ final class RuntimeTest extends TestCase
     {
         return Runner::new()
             ->root(dirname(__DIR__))
-            ->specs(['tests/fixtures'])
+            ->specs(['tests/fixtures/calc.spec.yaml'])
             ->strict()
             ->perfRuns(5);
     }
@@ -44,15 +43,16 @@ final class RuntimeTest extends TestCase
 
     private static function withAuthz(Runner $r): Runner
     {
-        return $r->authorization('add', fn (string $role, Effects $effects) => Calc::add(1, 2, $effects, $role));
+        return $r->authorization('add', fn (string $role, TestContext $ctx) => Calc::inDirectory(
+            $ctx,
+            fn (string $directory) => Calc::add(1, 2, $directory, $role),
+        ));
     }
 
     private static function withTest(Runner $r): Runner
     {
         return $r->test('FR-001', 'add_numbers', function (TestContext $ctx): void {
-            $sum = $ctx->contract('add')->call(['a' => 1, 'b' => 2], fn (array $i) => Calc::add($i['a'], $i['b'], $ctx->effects()));
-            self::assertSame(3, $sum);
-            $ctx->effects()->verify();
+            self::assertSame(3, Calc::inDirectory($ctx, fn (string $directory) => Calc::add(1, 2, $directory)));
         });
     }
 
@@ -133,13 +133,60 @@ final class RuntimeTest extends TestCase
 
     public function testUndeclaredSideEffectFails(): void
     {
+        $runner = self::untested()->test('FR-001', 'add', fn (TestContext $ctx) => Calc::inDirectory(
+            $ctx,
+            function (string $directory): int {
+                file_put_contents("{$directory}/oops", 'x');
+                return Calc::add(1, 2, $directory);
+            },
+        ));
+        self::assertSame(
+            "side effects do not match FR-001:\n  - undeclared created file `oops`",
+            self::failure($runner->execute(), 'add'),
+        );
+    }
+
+    public function testASideEffectThatDoesNotHappenFails(): void
+    {
+        $runner = self::untested()->test('FR-001', 'add', fn (TestContext $ctx) => Calc::inDirectory($ctx, fn () => 3));
+        $message = self::failure($runner->execute(), 'add');
+        self::assertStringContainsString('expected created file `added.log`, none', $message);
+    }
+
+    public function testWithoutASessionSideEffectsAreUnproven(): void
+    {
+        $session = getenv('SDD_SESSION');
+        putenv('SDD_SESSION');
+        try {
+            $report = self::complete()->execute();
+        } finally {
+            putenv("SDD_SESSION={$session}");
+        }
+        self::assertFalse($report->testsFailed, print_r($report->outcomes, true));
+        self::assertTrue($report->strictFailed);
+        self::assertSame('unproven', $report->coverage[0]->status);
+        self::assertStringContainsString('`sdd test`', $report->coverage[0]->detail);
+    }
+
+    public function testAProblemThatTheTestCatchesFails(): void
+    {
         $runner = self::untested()->test('FR-001', 'add', function (TestContext $ctx): void {
-            $ctx->effects()->event('Added');
-            $ctx->effects()->event('Oops');
-            $ctx->effects()->verify();
+            try {
+                $ctx->service('printer')->address();
+            } catch (\Throwable) {
+            }
+            Calc::inDirectory($ctx, fn (string $directory) => Calc::add(1, 2, $directory));
+        });
+        self::assertStringContainsString('printer', self::failure($runner->execute(), 'add'));
+    }
+
+    public function testADeclaredErrorFailsTheTest(): void
+    {
+        $runner = self::untested()->test('FR-001', 'add', function (TestContext $ctx): void {
+            $ctx->contract('add')->call(['a' => 1000, 'b' => 2], fn (array $i) => Calc::add($i['a'], $i['b']));
         });
         $message = self::failure($runner->execute(), 'add');
-        self::assertStringContainsString('undeclared event `Oops`', $message);
+        self::assertStringContainsString('`add` failed with ERR-001 (TOO_BIG): ', $message);
     }
 
     public function testContractInputIsValidated(): void
@@ -194,7 +241,10 @@ final class RuntimeTest extends TestCase
     public function testForbiddenRoleThatGetsThroughFails(): void
     {
         $runner = self::withTest(self::withPerf(self::withDoor(self::withRule(self::base()))))
-            ->authorization('add', fn (string $role, Effects $effects) => Calc::add(1, 2, $effects, 'user'));
+            ->authorization('add', fn (string $role, TestContext $ctx) => Calc::inDirectory(
+                $ctx,
+                fn (string $directory) => Calc::add(1, 2, $directory),
+            ));
         $message = self::failure($runner->execute(), 'calc::add[as-guest]');
         self::assertStringContainsString(
             'role `guest` may not call `add`, but the call succeeded (expected ERR-003 (FORBIDDEN))',
@@ -205,13 +255,24 @@ final class RuntimeTest extends TestCase
     public function testRefusedCallWithSideEffectsFails(): void
     {
         $runner = self::withTest(self::withPerf(self::withDoor(self::withRule(self::base()))))
-            ->authorization('add', function (string $role, Effects $effects) {
-                $effects->event('Audit');
-                return Calc::add(1, 2, null, $role);
-            });
+            ->authorization('add', fn (string $role, TestContext $ctx) => Calc::inDirectory(
+                $ctx,
+                function (string $directory) use ($role): int {
+                    file_put_contents("{$directory}/audit", 'x');
+                    return Calc::add(1, 2, $directory, $role);
+                },
+            ));
         $message = self::failure($runner->execute(), 'calc::add[as-guest]');
         self::assertStringContainsString('refused call had side effects', $message);
-        self::assertStringContainsString('undeclared event `Audit`', $message);
+        self::assertStringContainsString('undeclared created file `audit`', $message);
+    }
+
+    public function testRefusedCallThatNobodySawFails(): void
+    {
+        $runner = self::withTest(self::withPerf(self::withDoor(self::withRule(self::base()))))
+            ->authorization('add', fn (string $role) => Calc::add(1, 2, null, $role));
+        $message = self::failure($runner->execute(), 'calc::add[as-guest]');
+        self::assertStringContainsString('nobody saw what the refused call of `add` did', $message);
     }
 
     public function testUnknownTestIdIsAConfigurationError(): void
@@ -256,111 +317,16 @@ final class RuntimeTest extends TestCase
     public function testUnsupportedIrVersionIsRejected(): void
     {
         $this->expectException(ConfigurationError::class);
-        $this->expectExceptionMessage('spec document version 1 is not supported (expected 2)');
+        $this->expectExceptionMessage('spec document version 1 is not supported (expected 4)');
         Runner::new()->withIrJson('{"sdd_ir": 1, "specs": []}');
-    }
-
-    // --- automatic side-effect check ------------------------------------------------
-
-    /** Everything but the FR-001 test, which is `$body`. */
-    private static function withBody(\Closure $body, ?Runner $base = null): Runner
-    {
-        return self::withAuthz(self::withPerf(self::withDoor(self::withRule($base ?? self::base()))))
-            ->test('FR-001', 'add_numbers', $body);
-    }
-
-    /** A runner on a copy of the calc spec whose FR-001 side effects are `$sideEffects` ('' drops them). */
-    private static function calcWithSideEffects(string $sideEffects): Runner
-    {
-        $yaml = (string) file_get_contents(dirname(__DIR__) . '/tests/fixtures/calc.spec.yaml');
-        $line = "    side_effects: {events: [Added]}\n";
-        self::assertStringContainsString($line, $yaml);
-        $dir = sys_get_temp_dir() . '/sdd-php-' . bin2hex(random_bytes(6));
-        mkdir($dir);
-        file_put_contents(
-            "{$dir}/calc.spec.yaml",
-            str_replace($line, $sideEffects === '' ? '' : "    side_effects: {$sideEffects}\n", $yaml),
-        );
-        self::$tempDirs[] = $dir;
-        return Runner::new()->root($dir)->specs(['.'])->strict()->perfRuns(5);
-    }
-
-    /** @var list<string> */
-    private static array $tempDirs = [];
-
-    protected function tearDown(): void
-    {
-        foreach (self::$tempDirs as $dir) {
-            @unlink("{$dir}/calc.spec.yaml");
-            @rmdir($dir);
-        }
-        self::$tempDirs = [];
-    }
-
-    private static function add(TestContext $ctx, int $times = 1): void
-    {
-        for ($i = 0; $i < $times; $i++) {
-            $ctx->contract('add')->call(['a' => 1, 'b' => 2], fn (array $in) => Calc::add($in['a'], $in['b'], $ctx->effects()));
-        }
-    }
-
-    public function testUnverifiedTestPassesWhenEffectsMatch(): void
-    {
-        $report = self::withBody(fn (TestContext $ctx) => self::add($ctx))->execute();
-        self::assertSame(Outcome::PASSED, $report->outcome('add_numbers')?->status);
-    }
-
-    public function testUnverifiedTestFailsWhenEffectsDoNotMatch(): void
-    {
-        // events: [Added] means exactly once
-        $message = self::failure(self::withBody(fn (TestContext $ctx) => self::add($ctx, 2))->execute(), 'add_numbers');
-        self::assertSame(
-            "side effects do not match FR-001 (checked after the test, which did not call verify() or assertNone()):\n"
-            . '  - event `Added`: expected 1, emitted 2',
-            $message,
-        );
-        $message = self::failure(self::withBody(fn (TestContext $ctx) => null)->execute(), 'add_numbers');
-        self::assertStringEndsWith("assertNone()):\n  - expected event `Added`, not emitted", $message);
-    }
-
-    public function testVerifyReportsCountMismatch(): void
-    {
-        $message = self::failure(self::withBody(function (TestContext $ctx): void {
-            self::add($ctx, 3);
-            $ctx->effects()->verify();
-        })->execute(), 'add_numbers');
-        self::assertSame("side effects do not match FR-001:\n  - event `Added`: expected 1, emitted 3", $message);
-    }
-
-    public function testCountAnyAllowsRepeats(): void
-    {
-        $runner = self::calcWithSideEffects('{events: [{name: Added, count: any}]}');
-        $report = self::withBody(fn (TestContext $ctx) => self::add($ctx, 3), $runner)->execute();
-        self::assertSame(Outcome::PASSED, $report->outcome('add_numbers')?->status);
-
-        $runner = self::calcWithSideEffects('{events: [{name: Added, count: 2}]}');
-        $message = self::failure(self::withBody(fn (TestContext $ctx) => self::add($ctx, 3), $runner)->execute(), 'add_numbers');
-        self::assertStringEndsWith('  - event `Added`: expected 2, emitted 3', $message);
-    }
-
-    public function testAssertNoneReplacesTheAutomaticCheck(): void
-    {
-        $report = self::withBody(fn (TestContext $ctx) => $ctx->effects()->assertNone())->execute();
-        self::assertSame(Outcome::PASSED, $report->outcome('add_numbers')?->status);
     }
 
     public function testFailingTestKeepsItsOwnMessage(): void
     {
-        $message = self::failure(self::withBody(function (TestContext $ctx): void {
-            self::add($ctx, 2);
-            self::fail('boom');
-        })->execute(), 'add_numbers');
-        self::assertSame('boom', $message);
-    }
-
-    public function testRequirementWithoutSideEffectsIsNotChecked(): void
-    {
-        $report = self::withBody(fn (TestContext $ctx) => self::add($ctx, 2), self::calcWithSideEffects(''))->execute();
-        self::assertSame(Outcome::PASSED, $report->outcome('add_numbers')?->status);
+        $runner = self::untested()->test('FR-001', 'add', function (TestContext $ctx): void {
+            Calc::inDirectory($ctx, fn () => 3);
+            self::fail('wrong sum');
+        });
+        self::assertSame('wrong sum', self::failure($runner->execute(), 'add'));
     }
 }

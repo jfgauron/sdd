@@ -80,7 +80,8 @@ def test_refs_resolve_relative_to_the_spec_file(tmp_path):
     spec_file = tmp_path / "x.spec.yaml"
     spec_file.write_text(
         "feature: x\ntitle: X\nsummary: s\n"
-        "contracts:\n  go:\n    description: d\n    input: { $ref: schemas/in.json }\n"
+        "contracts:\n  go:\n    kind: function\n    description: d\n"
+        "    input: { $ref: schemas/in.json }\n"
     )
     assert load_spec(spec_file).contracts["go"].input == {"type": "string"}
 
@@ -91,7 +92,8 @@ def test_circular_refs_are_reported(tmp_path):
     spec_file = tmp_path / "x.spec.yaml"
     spec_file.write_text(
         "feature: x\ntitle: X\nsummary: s\n"
-        "contracts:\n  go:\n    description: d\n    input: { $ref: a.json }\n"
+        "contracts:\n  go:\n    kind: function\n    description: d\n"
+        "    input: { $ref: a.json }\n"
     )
     with pytest.raises(SpecError, match="circular"):
         load_spec(spec_file)

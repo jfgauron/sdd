@@ -1,0 +1,17 @@
+feature: web
+title: Web
+summary: A server for the runtime's own tests.
+contracts:
+  ping:
+    kind: http
+    description: Answers.
+    endpoint: GET /ping
+    outcomes:
+      200: {body: {type: object}}
+requirements:
+  FR-001:
+    title: Ping
+    contract: ping
+    description: The server answers.
+    scenarios: [{given: a server, when: it gets a ping, then: it answers}]
+    side_effects: {}

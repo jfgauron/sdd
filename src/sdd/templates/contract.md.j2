@@ -1,0 +1,116 @@
+{#- One contract: `c`, in the terms of its kind. -#}
+{% macro table(rows) %}
+| Field | Type | Required | Constraints | Description |
+|---|---|---|---|---|
+{% for r in rows %}
+| `{{ r.name }}` | `{{ r.type | md_cell }}` | {{ "yes" if r.required else "no" }} | {{ r.constraints | md_cell }} | {{ r.description | md_cell }} |
+{% endfor %}
+{% endmacro %}
+{% macro schema_table(schema) %}
+{% set rows = schema | schema_rows %}
+{% if rows %}
+{{ table(rows) }}
+{% else %}
+`{{ schema | type_label }}`{{ (": " ~ schema.get("description")) if schema.get("description") else "" }}
+{% endif %}
+{% endmacro %}
+{% macro parameters(title, group, required=false) %}
+{% if group %}
+**{{ title }}**
+
+{{ table(group | parameter_rows(required)) }}
+
+{% endif %}
+{% endmacro %}
+{% macro content(title, schema) %}
+{% if schema is not none %}
+**{{ title }}**
+
+{{ schema_table(schema) }}
+
+{% endif %}
+{% endmacro %}
+{% if c.kind == "function" %}
+**Kind:** function{{ (" · **Target:** `" ~ c.target ~ "`") if c.target else "" }}
+{% elif c.kind == "cli" %}
+**Kind:** command · `{{ c.command }}{{ " [options]" if c.options else "" }}{% for a in c.arguments %} <{{ a }}>{% endfor %}`
+{% elif c.kind == "http" %}
+**Kind:** HTTP request · `{{ c.endpoint }}`
+{% elif c.kind == "graphql" %}
+**Kind:** GraphQL request · `POST {{ c.endpoint }}`
+{% elif c.kind == "grpc" %}
+**Kind:** gRPC method · `{{ c.method }}` · **Definition:** `{{ c.proto }}`
+{% elif c.kind == "event" %}
+**Kind:** {{ c.direction }} message · `{{ c.channel }}`
+{% elif c.kind == "file" %}
+**Kind:** {{ c.direction }} file · `{{ c.path }}` ({{ c.format }})
+{% endif %}
+
+{{ c.description }}
+
+{% if c.kind == "function" %}
+{{ content("Input", c.input) }}
+{{ content("Output", c.output) }}
+{% if c.raises %}
+**Raises**
+
+| Error | Code | When |
+|---|---|---|
+{% for e in c.raises %}
+| {{ e | error_link }} | `{{ spec.errors[e].code }}` | {{ spec.errors[e].when | md_cell }} |
+{% endfor %}
+
+{% endif %}
+{% elif c.kind == "cli" %}
+{{ parameters("Arguments", c.arguments) }}
+{{ parameters("Options", c.options) }}
+{{ parameters("Environment variables", c.environment) }}
+{{ content("Standard input", c.stdin) }}
+{% elif c.kind == "http" %}
+{{ parameters("Path", c.path, true) }}
+{{ parameters("Query", c.query) }}
+{{ parameters("Headers", c.headers) }}
+{{ content("Body (`" ~ c.content_type ~ "`)", c.body) }}
+{% elif c.kind == "graphql" %}
+```graphql
+{{ c.document.strip() }}
+```
+
+{{ parameters("Variables", c.variables) }}
+{{ parameters("Headers", c.headers) }}
+{% elif c.kind == "grpc" %}
+{{ content("Request", c.request) }}
+{{ parameters("Metadata", c.metadata) }}
+{% elif c.kind == "event" %}
+{{ parameters("Headers", c.headers) }}
+{{ content("Payload", c.payload) }}
+{% elif c.kind == "file" %}
+{{ parameters("Path parameters", c.parameters, true) }}
+{{ content("Content", c.content) }}
+{% endif %}
+{% if c.kind != "function" and c.outcomes %}
+**Outcomes**
+
+| {{ {"cli": "Exit code", "http": "Status", "grpc": "Status"}.get(c.kind, "Outcome") }} | What the user gets | Errors |
+|---|---|---|
+{% for key, o in c.outcomes.items() %}
+| `{{ key }}` | {{ o | outcome_text | md_cell }} | {{ (o.errors | map("error_link") | join(", ")) or "—" }} |
+{% endfor %}
+
+{% for key, o in c.outcomes.items() %}
+{% if c.kind == "cli" %}
+{% for name in ["stdout", "stderr"] %}
+{% if o[name].is_json is defined %}
+{{ content("`" ~ key ~ "`: " ~ name, o[name].is_json) }}
+{% endif %}
+{% endfor %}
+{% elif c.kind == "http" %}
+{{ parameters("`" ~ key ~ "`: headers", o.headers) }}
+{{ content("`" ~ key ~ "`: body", o.body) }}
+{% elif c.kind == "graphql" %}
+{{ content("`" ~ key ~ "`: data", o.data) }}
+{% elif c.kind == "grpc" %}
+{{ content("`" ~ key ~ "`: response", o.response) }}
+{% endif %}
+{% endfor %}
+{% endif %}

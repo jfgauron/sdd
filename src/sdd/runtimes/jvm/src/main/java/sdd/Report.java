@@ -12,7 +12,7 @@ public record Report(
     /** Outcome of one test: the failure message or skip reason in {@code message}. */
     public record Outcome(Status status, String message) {}
 
-    /** Coverage of one spec item; status is passed, failed, skipped or missing. */
+    /** Coverage of one spec item; status is passed, failed, skipped, missing or unproven. */
     public record CoverageLine(String feature, String item, String status, String detail) {}
 
     public Outcome outcome(String test) {

@@ -3,6 +3,8 @@ package sdd;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
+import org.opentest4j.TestAbortedException;
+
 /** Finds the spec error code of an exception. */
 final class Errors {
     private static final String[] METHODS = {"errorCode", "code", "getCode", "getErrorCode"};
@@ -35,10 +37,16 @@ final class Errors {
         return null;
     }
 
-    /** Assertion failures are test failures, never an error result of the code under test. */
+    /**
+     * Assertion failures are test failures, never an error result of the code under test. A
+     * {@link DeclaredError} is such a result. An assumption that does not hold ends the test too.
+     */
     static void rethrowAssertions(Throwable error) {
-        if (error instanceof AssertionError assertion) {
+        if (error instanceof AssertionError assertion && !(error instanceof DeclaredError)) {
             throw assertion;
+        }
+        if (error instanceof TestAbortedException aborted) {
+            throw aborted;
         }
     }
 

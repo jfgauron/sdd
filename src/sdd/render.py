@@ -15,6 +15,7 @@ from typing import Any
 
 import jinja2
 
+from .contracts import TextRule, split_parameter
 from .loader import SpecError
 from .model import BusinessRule, Scenario, Spec, StateMachine
 
@@ -55,8 +56,10 @@ def render_all(specs: list[tuple[Path, Spec]], out_dir: Path) -> dict[str, str]:
     return outputs
 
 
-def render_new_spec(feature: str, title: str, filename: str) -> str:
-    return render_template("new.spec.yaml.j2", feature=feature, title=title, filename=filename)
+def render_new_spec(feature: str, title: str, filename: str, kind: str) -> str:
+    return render_template(
+        "new.spec.yaml.j2", feature=feature, title=title, filename=filename, kind=kind
+    )
 
 
 def render_template(template: str, /, **context: Any) -> str:
@@ -87,6 +90,8 @@ def _environment() -> jinja2.Environment:
         error_link=error_link,
         md_cell=md_cell,
         mermaid_states=mermaid_states,
+        outcome_text=outcome_text,
+        parameter_rows=parameter_rows,
         ms=lambda v: "—" if v is None else f"{v:g} ms",
         rps=lambda v: "—" if v is None else f"{v:g} req/s",
         rule_link=lambda rule_id: f"[{rule_id}](#{rule_id.lower()})",
@@ -195,6 +200,44 @@ def schema_rows(schema: Any, prefix: str = "") -> list[dict[str, Any]]:
     return rows
 
 
+def parameter_rows(parameters: dict[str, Any], required: bool = False) -> list[dict[str, Any]]:
+    """Table rows for named parameters: options, headers, query values..."""
+    split = {name: split_parameter(schema) for name, schema in parameters.items()}
+    return schema_rows(
+        {
+            "properties": {name: schema for name, (schema, _) in split.items()},
+            "required": [name for name, (_, needed) in split.items() if needed or required],
+        }
+    )
+
+
+def outcome_text(outcome: Any) -> str:
+    """One table cell: what an outcome means, and what its text outputs hold."""
+    parts = [outcome.description.strip()] if outcome.description else []
+    if outcome.invalid_input:
+        parts.append("Answers input that the contract does not allow.")
+    for name in ("stdout", "stderr"):
+        rule = getattr(outcome, name, "any")
+        if rule == "empty":
+            parts.append(f"{name}: empty.")
+        elif isinstance(rule, TextRule):
+            parts.append(f"{name}: {_text_rule(rule)}.")
+    return " ".join(parts) or "—"
+
+
+def _text_rule(rule: TextRule) -> str:
+    parts = []
+    if rule.equals is not None:
+        parts.append(f"exactly `{json.dumps(rule.equals, ensure_ascii=False)}`")
+    if rule.contains:
+        parts.append("contains " + " and ".join(f"`{text}`" for text in rule.contains))
+    if rule.pattern is not None:
+        parts.append(f"matches `{rule.pattern}`")
+    if rule.is_json is not None:
+        parts.append("JSON, as below")
+    return ", ".join(parts)
+
+
 def decision_table(rule: BusinessRule) -> str:
     columns = rule.columns
     header = [col if col in rule.inputs else f"→ {col}" for col in columns]
@@ -226,7 +269,7 @@ def mermaid_states(machine: StateMachine) -> str:
 
 
 def authz_matrix(spec: Spec) -> str:
-    contracts = list(spec.contracts)
+    contracts = spec.role_contracts()
     lines = [
         "| Role | " + " | ".join(f"`{c}`" for c in contracts) + " |",
         "|---|" + "---|" * len(contracts),

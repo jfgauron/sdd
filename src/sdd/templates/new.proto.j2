@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package example.v1;
+
+service Examples {
+  rpc DoSomething(DoSomethingRequest) returns (DoSomethingResponse);
+}
+
+message DoSomethingRequest {
+  string example_field = 1;
+}
+
+message DoSomethingResponse {
+  string id = 1;
+}

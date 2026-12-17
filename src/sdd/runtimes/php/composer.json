@@ -1,12 +1,15 @@
 {
     "name": "sdd/sdd",
-    "description": "PHP runtime for sdd specs: generated PHPUnit tests, effects recorder, contract guard, coverage.",
+    "description": "PHP runtime for sdd specs: generated PHPUnit tests, interfaces, contract guard, coverage.",
     "type": "library",
     "license": "MIT-0",
     "require": {
         "php": ">=8.2",
         "opis/json-schema": "^2.3",
         "phpunit/phpunit": "^11.5"
+    },
+    "require-dev": {
+        "brianium/paratest": "^7.8"
     },
     "autoload": {
         "psr-4": {

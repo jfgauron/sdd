@@ -11,37 +11,54 @@ final class ContractGuard
 {
     /** @var array<string, mixed> */
     private readonly array $contract;
+    private ?string $directory = null;
 
-    public function __construct(private readonly Spec $spec, private readonly string $name)
-    {
+    /** @param \Closure(): void $used records each use */
+    public function __construct(
+        private readonly Spec $spec,
+        private readonly string $name,
+        private readonly \Closure $used,
+        private readonly Talk $talk,
+    ) {
         $contract = $spec->section('contracts')[$name] ?? null;
         if ($contract === null) {
             throw new Failure("unknown contract `{$name}` in {$spec->feature}");
+        }
+        if ($contract['mode'] !== 'call') {
+            throw new Failure(
+                "contract `{$name}` is a {$contract['kind']} interface, not a function: use interface('{$name}', new At(...))",
+            );
         }
         $this->contract = $contract;
     }
 
     /**
-     * Validate `$input`, call `$fn($input)`, validate its result and return it. An
-     * exception fails the test (use expectError() when an error is expected).
+     * A guard for code that works in `$directory`: its files are compared with the spec by
+     * their names there. The default is a new directory of sdd.
+     */
+    public function in(string $directory): self
+    {
+        $copy = clone $this;
+        $copy->directory = Cli::absolute($directory);
+        return $copy;
+    }
+
+    /**
+     * Validate `$input`, call `$fn($input)`, validate its result and return it. A declared
+     * error is thrown as a CatalogError (use expectError() when an error is expected).
      */
     public function call(mixed $input, callable $fn): mixed
     {
-        $this->checkInput($input);
         try {
-            $value = $fn($input);
+            $value = $this->run($input, $fn);
         } catch (\Throwable $error) {
             if (!ErrorCode::isDomainError($error)) {
                 throw $error;
             }
             $id = $this->declared($error);
-            throw new Failure(sprintf(
-                '`%s` failed with %s (%s): %s',
-                $this->name,
-                $id,
-                ErrorCode::of($error),
-                ErrorCode::describe($error),
-            ));
+            $code = (string) ErrorCode::of($error);
+            $told = sprintf('`%s` failed with %s (%s): %s', $this->name, $id, $code, ErrorCode::describe($error));
+            throw new CatalogError($code, $told, $error);
         }
         $schema = $this->spec->schema($this->name, 'output');
         if ($schema !== null) {
@@ -58,9 +75,8 @@ final class ContractGuard
             throw new Failure("unknown error {$errorId}");
         }
         $expected = $this->spec->errorCode($errorId);
-        $this->checkInput($input);
         try {
-            $fn($input);
+            $this->run($input, $fn);
         } catch (\Throwable $error) {
             if (!ErrorCode::isDomainError($error)) {
                 throw $error;
@@ -82,9 +98,24 @@ final class ContractGuard
         throw new Failure("expected {$errorId} ({$expected}), but `{$this->name}` succeeded");
     }
 
-    private function checkInput(mixed $input): void
+    /** Validate `$input`, and call `$fn` while sdd looks at what leaves the process. */
+    private function run(mixed $input, callable $fn): mixed
     {
         Schema::validate($this->spec->schema($this->name, 'input'), $input, "{$this->name} input");
+        ($this->used)();
+        $asked = [
+            'contract' => "{$this->spec->feature}:{$this->name}",
+            'options' => (object) ($this->directory === null ? [] : ['directory' => $this->directory]),
+        ];
+        $this->talk->ask('begin', $asked);
+        $failed = true;
+        try {
+            $value = $fn($input);
+            $failed = false;
+            return $value;
+        } finally {
+            $this->talk->ask('end', $asked + ['failed' => $failed]);
+        }
     }
 
     private function declared(\Throwable $error): string

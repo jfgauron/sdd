@@ -16,7 +16,7 @@ import tools.jackson.databind.node.ObjectNode;
  */
 public final class Spec {
     /** The `sdd_ir` version this runtime reads. */
-    public static final int IR_VERSION = 2;
+    public static final int IR_VERSION = 4;
 
     public final String feature;
     public final String title;
@@ -28,26 +28,24 @@ public final class Spec {
     public final Security security;
     public final Map<String, Budget> performance;
 
-    public record Requirement(String title, SideEffects sideEffects) {}
+    /** {@code sideEffects}: if the requirement declares them. sdd compares them. */
+    public record Requirement(String title, String contract, boolean sideEffects) {}
 
-    /** Declared side effects; {@code db} values are a row delta (number) or a word. */
-    public record SideEffects(
-            Map<String, JsonNode> db,
-            List<EventEffect> events,
-            List<ExternalCall> externalCalls,
-            List<String> cacheSet,
-            List<String> cacheInvalidated) {
-        public static final SideEffects NONE =
-                new SideEffects(Map.of(), List.of(), List.of(), List.of(), List.of());
-    }
-
-    /** An event that must be emitted {@code count} times ({@code null}: at least once). */
-    public record EventEffect(String name, Integer count) {}
-
-    /** A call that must be made {@code count} times ({@code null}: at least once). */
-    public record ExternalCall(String service, String operation, Integer count) {}
-
-    public record Contract(JsonNode input, JsonNode output, List<String> raises) {}
+    /**
+     * What a runtime needs of a contract, whatever its kind.
+     *
+     * @param mode how a test uses it: {@code call} (a function), {@code exchange} or {@code deliver} (an interface)
+     * @param outcomes the results of an interface that tests must see
+     * @param roles if the authorization matrix applies to it
+     */
+    public record Contract(
+            String kind,
+            String mode,
+            List<String> outcomes,
+            boolean roles,
+            JsonNode input,
+            JsonNode output,
+            List<String> raises) {}
 
     public record Rule(
             String title, List<String> inputs, List<String> outputs, List<ObjectNode> decisionTable) {}
@@ -65,10 +63,13 @@ public final class Spec {
         title = node.path("title").asString("");
         requirements = map(node.path("requirements"), r -> new Requirement(
                 r.path("title").asString(""),
-                r.has("side_effects") && !r.get("side_effects").isNull()
-                        ? sideEffects(r.get("side_effects"))
-                        : null));
+                r.path("contract").asString(null),
+                r.has("side_effects") && !r.get("side_effects").isNull()));
         contracts = map(node.path("contracts"), c -> new Contract(
+                c.path("kind").asString(),
+                c.path("mode").asString(),
+                strings(c.path("outcomes")),
+                c.path("roles").asBoolean(),
                 c.path("input"),
                 c.has("output") && !c.get("output").isNull() ? c.get("output") : null,
                 strings(c.path("raises"))));
@@ -107,21 +108,6 @@ public final class Spec {
         return error != null && code != null && (error.code().equals(code) || errorId.equals(code));
     }
 
-    private static SideEffects sideEffects(JsonNode node) {
-        Map<String, JsonNode> db = map(node.path("db"), v -> v);
-        List<EventEffect> events = new ArrayList<>();
-        node.path("events").forEach(e -> events.add(new EventEffect(e.path("name").asString(), count(e))));
-        List<ExternalCall> calls = new ArrayList<>();
-        node.path("external_calls").forEach(c -> calls.add(
-                new ExternalCall(c.path("service").asString(), c.path("operation").asString(), count(c))));
-        return new SideEffects(
-                db,
-                Collections.unmodifiableList(events),
-                Collections.unmodifiableList(calls),
-                strings(node.path("cache_set")),
-                strings(node.path("cache_invalidated")));
-    }
-
     private static <T> Map<String, T> map(JsonNode node, Function<JsonNode, T> f) {
         Map<String, T> out = new LinkedHashMap<>();
         if (node.isObject()) {
@@ -140,12 +126,6 @@ public final class Spec {
             node.forEach(v -> out.add(v.asString()));
         }
         return Collections.unmodifiableList(out);
-    }
-
-    /** A side effect's {@code count}: a positive integer, or null for "at least once". */
-    private static Integer count(JsonNode node) {
-        JsonNode value = node.path("count");
-        return value.isIntegralNumber() ? value.asInt() : null;
     }
 
     private static Double number(JsonNode node, String name) {

@@ -21,9 +21,12 @@ Bindings connect generated tests to your code. Register them in a conftest.py:
         return lambda: service.place_order(...)
 
     @authorization("place_order")        # one call per role in security.authz
-    def place_order_as(role, effects):   # `effects` is optional
-        service = make_service(effects)  # wire the recorder into your test doubles
-        service.place_order(..., role=role)   # valid inputs; only the role varies
+    def place_order_as(role):            # valid inputs; only the role varies
+        return contract("place_order")({"headers": login(role), "body": ...})
+
+`contract("name", ...)` gives what the fixture `sdd_contract` gives. An authorization binding
+must use it: sdd checks that a refused call has no side effects. For an interface, it returns
+the answer.
 
 Errors are matched to the error catalog by code: by default an exception's `code`
 attribute must equal an error's `code` (e.g. "CART_EMPTY") or its ID ("ERR-001").
@@ -33,20 +36,21 @@ Register `@error_code` to read codes some other way.
 from __future__ import annotations
 
 import dataclasses
+import functools
 import importlib
-import re
-from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from datetime import date, datetime, time
 from decimal import Decimal
 from enum import Enum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from jsonschema import Draft202012Validator
-
-from .model import ErrorDef, SideEffects, Spec
+from .client import Talk
+from .contracts import mode
+from .exchange import schema_problems
+from .model import ErrorDef, Spec
 
 # --- bindings registry ----------------------------------------------------------
 
@@ -94,9 +98,7 @@ def authorization(ref: str) -> Callable[[Any], Any]:
     For each role in security.authz: an allowed call must succeed; a forbidden one must
     raise security.denied_error (or a PermissionError when no denied_error is set).
 
-    If the binding accepts an `effects` argument, it receives an Effects recorder to wire
-    into its test doubles, and a refused call must leave it empty. Call `effects.clear()`
-    after any setup the binding does before the call.
+    It uses the contract with `contract(...)`: a refused call must have no side effects.
     """
     return lambda fn: _register("authorization", ref, fn)
 
@@ -111,6 +113,16 @@ def error_code_of(exc: BaseException) -> Any:
     if _ERROR_CODE:
         return _ERROR_CODE[0](exc)
     return getattr(exc, "code", None)
+
+
+_GUARDS: list[Callable[..., Any]] = []
+
+
+def contract(ref: str, fn: Callable[..., Any] | None = None, **options: Any) -> Any:
+    """The guard of a contract, for bindings: what the fixture `sdd_contract` gives to tests."""
+    if not _GUARDS:
+        raise RuntimeError("sdd: contract() works only in a pytest run that uses sdd")
+    return _GUARDS[-1](ref, fn, **options)
 
 
 def bindings() -> dict[str, dict[str, Any]]:
@@ -132,176 +144,6 @@ def find_error(spec: Spec, code: Any) -> str | None:
         if error_matches(error_id, error, code):
             return error_id
     return None
-
-
-# --- side effects ---------------------------------------------------------------
-
-
-class Effects:
-    """Records a test's side effects so they can be checked against the spec.
-
-    Your test doubles report what they do, e.g. a fake repository calls
-    `effects.db("orders", +1)`, a fake event bus calls `effects.event("OrderPlaced")`.
-    `verify()` then requires the recording to match the requirement's `side_effects`
-    exactly: everything declared happened, as many times as declared, and nothing
-    undeclared happened. A requirement test that calls neither `verify()` nor
-    `assert_none()` is verified automatically when it ends.
-    """
-
-    def __init__(
-        self,
-        resolver: Callable[[str], tuple[Spec, str]] | None = None,
-        default: str | None = None,
-    ) -> None:
-        self._resolver = resolver
-        self._default = default
-        self.verified = False
-        self.clear()
-
-    def db(self, table: str, change: int | str = 1) -> None:
-        self.db_changes.append((table, change))
-
-    def event(self, name: str) -> None:
-        self.events.append(name)
-
-    def call(self, service: str, operation: str) -> None:
-        self.calls.append((service, operation))
-
-    def cache_set(self, key: str) -> None:
-        self.cache_writes.append(key)
-
-    def cache_invalidated(self, key: str) -> None:
-        self.cache_invalidations.append(key)
-
-    def clear(self) -> None:
-        """Forget everything recorded so far (call it after a test's setup)."""
-        self.db_changes: list[tuple[str, int | str]] = []
-        self.events: list[str] = []
-        self.calls: list[tuple[str, str]] = []
-        self.cache_writes: list[str] = []
-        self.cache_invalidations: list[str] = []
-
-    def is_empty(self) -> bool:
-        return not (
-            self.db_changes
-            or self.events
-            or self.calls
-            or self.cache_writes
-            or self.cache_invalidations
-        )
-
-    def assert_none(self) -> None:
-        """Assert that nothing at all was recorded (e.g. at the end of a failure path)."""
-        self.verified = True
-        problems = compare_side_effects(SideEffects(), self)
-        if problems:
-            raise AssertionError("expected no side effects:\n  - " + "\n  - ".join(problems))
-
-    def verify(self, requirement: str | None = None) -> None:
-        """Check the recording against a requirement's side_effects.
-
-        The requirement defaults to the one the test is marked with.
-        """
-        self.verified = True
-        ref = requirement or self._default
-        if ref is None or self._resolver is None:
-            raise AssertionError(
-                "verify() needs a requirement: mark the test with @pytest.mark.spec('FR-001') "
-                "or call verify('FR-001')"
-            )
-        spec, requirement_id = self._resolver(ref)
-        expected = spec.requirements[requirement_id].side_effects
-        if expected is None:
-            raise AssertionError(
-                f"{requirement_id} does not specify side effects. Add side_effects to the spec "
-                "(use {} if there must be none)."
-            )
-        _check(requirement_id, expected, self, "")
-
-
-AUTO_VERIFIED = "checked after the test, which did not call verify() or assert_none()"
-
-
-def auto_verify(
-    effects: Effects, requirements: Iterable[tuple[str, SideEffects | None]], why: str = ""
-) -> None:
-    """After a passing requirement test that called neither `verify()` nor `assert_none()`:
-    check the recording
-    against each of the test's requirements that declares side_effects, in order."""
-    if effects.verified:
-        return
-    for requirement_id, expected in requirements:
-        if expected is not None:
-            _check(requirement_id, expected, effects, f" ({why or AUTO_VERIFIED})")
-
-
-def _check(requirement_id: str, expected: SideEffects, effects: Effects, note: str) -> None:
-    problems = compare_side_effects(expected, effects)
-    if problems:
-        raise AssertionError(
-            f"side effects do not match {requirement_id}{note}:\n  - " + "\n  - ".join(problems)
-        )
-
-
-def _key_pattern(key: str) -> re.Pattern[str]:
-    """'cart:{customer_id}' matches 'cart:42'."""
-    parts = re.split(r"\{[^{}]+\}", key)
-    return re.compile(".+?".join(re.escape(part) for part in parts))
-
-
-def compare_side_effects(expected: SideEffects, recorded: Effects) -> list[str]:
-    problems: list[str] = []
-
-    by_table: dict[str, list[int | str]] = {}
-    for table, change in recorded.db_changes:
-        by_table.setdefault(table, []).append(change)
-    for table, want in expected.db.items():
-        got = by_table.pop(table, None)
-        if got is None:
-            problems.append(f"expected a change to `{table}` ({want}), none recorded")
-        elif isinstance(want, int):
-            delta = sum(change for change in got if isinstance(change, int))
-            if delta != want:
-                problems.append(f"`{table}`: expected {want:+d} rows, recorded {delta:+d}")
-    for table, got in by_table.items():
-        problems.append(f"undeclared change to `{table}`: {', '.join(map(str, got))}")
-
-    emitted = Counter(recorded.events)
-    for event in expected.expected_events():
-        got = emitted[event.name]
-        if got == 0:
-            problems.append(f"expected event `{event.name}`, not emitted")
-        elif event.count != "any" and got != event.count:
-            problems.append(f"event `{event.name}`: expected {event.count}, emitted {got}")
-    declared_events = {event.name for event in expected.expected_events()}
-    for name in sorted(set(recorded.events) - declared_events):
-        problems.append(f"undeclared event `{name}`")
-
-    made = Counter(recorded.calls)
-    declared_calls = {(c.service, c.operation): c.count for c in expected.external_calls}
-    for (service, operation), count in sorted(declared_calls.items()):
-        got = made[(service, operation)]
-        if got == 0:
-            problems.append(f"expected external call `{service}.{operation}`, not made")
-        elif count != "any" and got != count:
-            problems.append(f"external call `{service}.{operation}`: expected {count}, made {got}")
-    for service, operation in sorted(set(recorded.calls) - set(declared_calls)):
-        problems.append(f"undeclared external call `{service}.{operation}`")
-
-    caches = (
-        ("cache write", expected.cache_set, recorded.cache_writes),
-        ("cache invalidation", expected.cache_invalidated, recorded.cache_invalidations),
-    )
-    for label, declared, got_keys in caches:
-        patterns = [(_key_pattern(key), key) for key in declared]
-        for pattern, key in patterns:
-            if not any(pattern.fullmatch(got) for got in got_keys):
-                problems.append(f"expected {label} `{key}`, none recorded")
-        for got in got_keys:
-            if not any(pattern.fullmatch(got) for pattern, _ in patterns):
-                problems.append(f"undeclared {label} `{got}`")
-
-    return problems
 
 
 # --- contracts ------------------------------------------------------------------
@@ -342,11 +184,28 @@ def to_jsonable(value: Any) -> Any:
 
 
 def validate_schema(schema: dict[str, Any], instance: Any, what: str) -> None:
-    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
-    errors = sorted(validator.iter_errors(instance), key=lambda e: [str(p) for p in e.path])
-    if errors:
-        lines = [f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errors]
-        raise AssertionError(f"{what} violates its schema:\n  - " + "\n  - ".join(lines))
+    problems = schema_problems(schema, instance)
+    if problems:
+        raise AssertionError(f"{what} violates its schema:\n  - " + "\n  - ".join(problems))
+
+
+# Tells the plugin that a test used a contract, and which outcome it saw.
+OnUse = Callable[[str, "str | None"], None]
+
+
+def _kept(method: Callable[..., Any]) -> Callable[..., Any]:
+    """Remember the problem that a guard raises: a test that catches it fails all the same."""
+
+    @functools.wraps(method)
+    def call(self: Any, *args: Any, **options: Any) -> Any:
+        __tracebackhide__ = True
+        try:
+            return method(self, *args, **options)
+        except AssertionError as problem:
+            self.talk.broken.append(str(problem))
+            raise
+
+    return call
 
 
 class ContractGuard:
@@ -356,22 +215,38 @@ class ContractGuard:
     `fn(**context, **payload)`, validates the result against the output schema, and
     checks that any error raised is one the contract declares. `context` carries
     arguments that are not part of the schema (e.g. the caller's identity).
+
+    Meanwhile `sdd test` sees what leaves the process. `directory` is the one that the code
+    works in: its files are compared with the spec by their names in that directory.
     """
 
-    def __init__(self, spec: Spec, name: str, fn: Callable[..., Any] | None = None) -> None:
+    def __init__(
+        self,
+        spec: Spec,
+        name: str,
+        fn: Callable[..., Any] | None = None,
+        on_use: OnUse = lambda name, outcome: None,
+        talk: Talk | None = None,
+        directory: str | None = None,
+    ) -> None:
         self.spec = spec
         self.name = name
         self.contract = spec.contracts[name]
+        self.on_use = on_use
+        self.talk = talk or Talk()
+        self.directory = directory
         if fn is None:
             if not self.contract.target:
                 raise ValueError(f"contract '{name}' has no target; pass the callable explicitly")
             fn = resolve_target(self.contract.target)
         self.fn = fn
 
+    @_kept
     def __call__(self, payload: Mapping[str, Any], /, **context: Any) -> Any:
         validate_schema(self.contract.input, to_jsonable(payload), f"{self.name} input")
+        self.on_use(self.name, None)
         try:
-            result = self.fn(**context, **payload)
+            result = self._run(payload, context)
         except Exception as exc:
             code = error_code_of(exc)
             error_id = find_error(self.spec, code)
@@ -390,6 +265,17 @@ class ContractGuard:
             validate_schema(self.contract.output, to_jsonable(result), f"{self.name} output")
         return result
 
+    def _run(self, payload: Mapping[str, Any], context: Mapping[str, Any]) -> Any:
+        asked = {"contract": f"{self.spec.feature}:{self.name}"}
+        self.talk("begin", **asked, options={"directory": self.directory})
+        failed = True
+        try:
+            result = self.fn(**context, **payload)
+            failed = False
+            return result
+        finally:
+            self.talk("end", **asked, failed=failed)
+
     @contextmanager
     def raises(self, error_id: str) -> Iterator[None]:
         """Assert the block raises the given catalog error."""
@@ -405,3 +291,185 @@ class ContractGuard:
                 f"expected {error_id} ({error.code}), got {type(exc).__name__}: {exc}"
             ) from exc
         raise AssertionError(f"expected {error_id} ({error.code}), but nothing was raised")
+
+
+class Answer:
+    """What an interface answered. Check it: `answer.expect(201)` or `answer.expect("ERR-002")`.
+
+    `outcome` is an exit code, a status... `error` is the catalog error, if any. What came back
+    is in `observation`, and each part is an attribute: `.stdout`, `.body`, `.response`...
+    """
+
+    def __init__(self, spec: Spec, name: str, told: Mapping[str, Any], talk: Talk) -> None:
+        self.contract = name
+        self.outcome: str = told["outcome"]
+        self.error: str | None = told["error"]
+        self.observation: dict[str, Any] = told["observation"]
+        self._errors = spec.errors
+        self.talk = talk
+        talk.unchecked.append(name)
+        self._checked = False
+
+    @_kept
+    def expect(self, wanted: int | str) -> Answer:
+        """Require an outcome (409, "NOT_FOUND") or an error of the catalog ("ERR-002")."""
+        __tracebackhide__ = True
+        if not self._checked:
+            self._checked = True
+            self.talk.unchecked.remove(self.contract)
+        got = self.error if wanted in self._errors else self.outcome
+        if str(wanted) != str(got):
+            seen = f"outcome {self.outcome}" + (f" ({self.error})" if self.error else "")
+            raise AssertionError(
+                f"`{self.contract}`: expected {wanted}, got {seen}: {self.observation}"
+            )
+        return self
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return self.__dict__["observation"][name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __repr__(self) -> str:
+        return f"<{self.contract}: {self.outcome} {self.error or ''} {self.observation}>"
+
+
+class InterfaceGuard:
+    """Uses an interface the way its user does, and enforces its contract.
+
+    `guard(input)` runs the program, sends the request, or reads the written file, and returns
+    the `Answer`. An outcome the contract does not declare, or one that is not as declared,
+    fails the test. Check each answer with `expect`:
+
+        sdd_contract("place_order")({"body": {"item": "lamp"}}).expect(201)
+
+    For what the feature reads (a consumed event, a read file), pass the code that takes it in:
+    it is called with the file's path, or with the payload (and the headers, when the contract
+    has them). Its error is the outcome `rejected`; otherwise the outcome is `accepted`.
+    """
+
+    def __init__(
+        self,
+        spec: Spec,
+        name: str,
+        fn: Callable[..., Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        on_use: OnUse = lambda name, outcome: None,
+        talk: Talk | None = None,
+    ) -> None:
+        self.spec = spec
+        self.name = name
+        self.contract = spec.contracts[name]
+        self.options = _options(options or {})
+        self.talk = talk or Talk()
+        self.on_use = on_use
+        self.fn = fn
+        delivers = mode(self.contract) == "deliver"
+        if delivers and fn is None:
+            raise ValueError(f"contract '{name}': pass the code that reads the {self.kind}")
+        if not delivers and fn is not None:
+            raise ValueError(
+                f"contract '{name}' is a {self.kind} interface: "
+                "sdd uses the real one, not a callable"
+            )
+
+    @property
+    def kind(self) -> str:
+        return self.contract.kind
+
+    @_kept
+    def __call__(self, given: Mapping[str, Any] | None = None, /, **options: Any) -> Answer:
+        """Use the interface once. `options` replace those of the guard for this use."""
+        __tracebackhide__ = True
+        asked = {
+            "contract": f"{self.spec.feature}:{self.name}",
+            "options": {**self.options, **_options(options)},
+        }
+        payload = to_jsonable(given or {})
+        if self.fn is None:
+            told = self.talk("exchange", **asked, input=payload)
+        else:
+            told = self._deliver(asked, payload)
+        self.on_use(self.name, told["outcome"])
+        return Answer(self.spec, self.name, told, self.talk)
+
+    def _deliver(self, asked: dict[str, Any], payload: dict[str, Any]) -> dict[str, Any]:
+        assert self.fn is not None
+        prepared = self.talk("prepare", **asked, input=payload)
+        delivered = prepared["given"]
+        if self.kind == "file":
+            arguments = [Path(delivered["path"])]
+        else:
+            arguments = [delivered.get("payload")]
+            if self.contract.headers:
+                arguments.append(delivered.get("headers", {}))
+        result: dict[str, Any] = {"refused": prepared["refused"]}
+        try:
+            self.fn(*arguments)
+        except Exception as exc:
+            result["error"] = to_jsonable(error_code_of(exc))
+            result["message"] = f"{type(exc).__name__}: {exc}"
+            try:
+                return self.talk("judge", **asked, **result)
+            except AssertionError as problem:
+                raise problem from exc
+        return self.talk("judge", **asked, **result)
+
+
+OPTIONS = ("base_url", "directory", "environment", "timeout")
+
+
+def _options(given: Mapping[str, Any]) -> dict[str, Any]:
+    for name in given:
+        if name not in OPTIONS:
+            raise TypeError(f"unknown option {name} (there are {', '.join(OPTIONS)})")
+    found = dict(given)
+    if found.get("directory") is not None:
+        found["directory"] = str(Path(found["directory"]).absolute())
+    if "environment" in found:
+        found["environment"] = {
+            k: v if v is None else str(v) for k, v in (found["environment"] or {}).items()
+        }
+    return found
+
+
+class ServiceGuard:
+    """A service of wiring.yaml, for the test itself. What a test does there is its setup."""
+
+    def __init__(self, name: str, talk: Talk) -> None:
+        self.name, self.talk = name, talk
+
+    @property
+    def address(self) -> str:
+        return self.talk("service", service=self.name)["address"]
+
+    def answer(self, operation: str, *answers: Mapping[str, Any]) -> None:
+        """What a fake answers in this test: `answer("charge", {"status": 402})`.
+
+        With several, each request gets the next one; the last one is for all that follow.
+        """
+        self.talk("service", service=self.name, operation=operation, answers=to_jsonable(answers))
+
+    def received(self) -> list[dict[str, Any]]:
+        """What arrived in this test. A call has `operation`, `request` and `body`; an event
+        has `event` and `body`."""
+        return self.talk("service", service=self.name, received=True)["received"]
+
+
+def guard(
+    spec: Spec,
+    name: str,
+    fn: Callable[..., Any] | None = None,
+    *,
+    on_use: OnUse = lambda name, outcome: None,
+    talk: Talk | None = None,
+    **options: Any,
+) -> ContractGuard | InterfaceGuard:
+    """The guard for a contract, whatever its kind."""
+    if mode(spec.contracts[name]) == "call":
+        directory = _options(options).pop("directory", None)
+        if set(options) - {"directory"}:
+            raise TypeError(f"contract '{name}' is a function: its only option is directory")
+        return ContractGuard(spec, name, fn, on_use, talk, directory)
+    return InterfaceGuard(spec, name, fn, options, on_use, talk)

@@ -1,4 +1,4 @@
-/** A spec violation found by a guard, the effects recorder or a generated test. */
+/** A spec violation found by a guard, a generated test or `sdd test`. */
 export class Failure extends Error {
   constructor(message) {
     super(message);

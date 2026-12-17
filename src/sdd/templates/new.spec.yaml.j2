@@ -18,12 +18,15 @@ errors:
     http_status: 422
     retryable: false
 
-# Interfaces. input and output are JSON Schema, inline or { $ref: schemas/file.json }.
+# The interface, in the terms of its user. `kind` says who uses it and how (see `sdd guide`).
+# Schemas are JSON Schema, inline or { $ref: schemas/file.json }. A parameter (an option, a
+# header...) is a JSON Schema with `required: true` when the user must give it.
 contracts:
   do_something:
-    kind: function  # function | http | event | cli
+    kind: {{ kind }}
+    description: TODO what its user gets from it.
+{% if kind == "function" %}
     target: package.module:do_something
-    description: TODO what calling this does.
     input:
       type: object
       additionalProperties: false
@@ -35,6 +38,101 @@ contracts:
       properties:
         id: { type: string, format: uuid }
     raises: [ERR-001]
+{% elif kind == "cli" %}
+    command: example do-something  # the program and its fixed words
+    arguments:  # in order; an array takes several words
+      file: { type: string, required: true, description: TODO }
+    options:  # a boolean is a flag without a value
+      --name: { type: string, description: TODO }
+      --force: { type: boolean, description: TODO }
+    outcomes:  # exit code -> what the user gets; every one needs a test
+      0: { stdout: { contains: TODO }, stderr: empty }
+      1: { stdout: empty, stderr: { pattern: "^error: " }, errors: [ERR-001] }
+      2: { stdout: empty, stderr: { contains: "usage:" }, invalid_input: true }
+{% elif kind == "http" %}
+    endpoint: POST /examples/{example_id}/things
+    path:
+      example_id: { type: string }
+    query:
+      dry_run: { type: boolean, description: TODO }
+    headers:
+      Authorization: { type: string, required: true }
+    body:
+      type: object
+      additionalProperties: false
+      required: [example_field]
+      properties:
+        example_field: { type: string, minLength: 1, description: TODO }
+    error_code: /body/code  # where an answer holds the `code` of the error
+    outcomes:  # status -> what the user gets; every one needs a test
+      201:
+        headers: { Location: { type: string, required: true } }
+        body:
+          type: object
+          required: [id]
+          properties:
+            id: { type: string, format: uuid }
+      422:
+        invalid_input: true  # it also answers requests that the contract does not allow
+        errors: [ERR-001]
+        body: { type: object, required: [code], properties: { code: { type: string } } }
+{% elif kind == "graphql" %}
+    endpoint: /graphql
+    document: |
+      mutation DoSomething($input: DoSomethingInput!) {
+        doSomething(input: $input) { id }
+      }
+    variables:
+      input:
+        type: object
+        required: [example_field]
+        properties:
+          example_field: { type: string }
+    outcomes:  # data, partial (data and errors), error; every one needs a test
+      data:
+        data:
+          type: object
+          required: [doSomething]
+          properties:
+            doSomething: { type: object, required: [id], properties: { id: { type: string } } }
+      error: { errors: [ERR-001] }  # its code is at /errors/0/extensions/code (see error_code)
+{% elif kind == "grpc" %}
+    proto: {{ feature | replace("-", "_") }}.proto  # relative to this file; it must exist
+    method: example.v1.Examples/DoSomething
+    metadata:
+      authorization: { type: string, required: true }
+    request:  # only what the .proto file cannot say
+      type: object
+      required: [example_field]
+    outcomes:  # status -> what the user gets; every one needs a test
+      OK:
+        response: { type: object, required: [id], properties: { id: { type: string } } }
+      INVALID_ARGUMENT: { errors: [ERR-001] }
+{% elif kind == "event" %}
+    channel: examples.something-happened
+    direction: consumed  # the feature receives it; or published: the feature sends it
+    payload:
+      type: object
+      required: [example_field]
+      properties:
+        example_field: { type: string }
+    outcomes:  # only when consumed; every one needs a test
+      accepted: {}
+      rejected: { errors: [ERR-001] }
+{% elif kind == "file" %}
+    path: config/example.toml  # from the project, '~/' or '/'; {names} go in `parameters`
+    direction: read  # the feature reads it; or written: the feature writes it
+    format: toml  # json | jsonl | yaml | toml | csv | text
+    content:
+      type: object
+      additionalProperties: false
+      required: [example_field]
+      properties:
+        example_field: { type: string }
+    outcomes:  # only when read; every one needs a test
+      accepted: {}
+      rejected: { errors: [ERR-001], invalid_input: true }
+{% endif %}
 
 # Business rules as decision tables. Use concrete values and include the boundaries.
 # Every row lists every input; outputs and error are optional in each row.
@@ -79,6 +177,7 @@ requirements:
       events: [ExampleHappened]  # each exactly once; or { name: X, count: 2 } / count: any
       external_calls:  # count: a number (default 1) or any (at least once)
         - { service: example_service, operation: example_call, count: 1 }
+      files: { created: ["reports/{day}.csv"] }  # or changed, deleted; also ~/ and **
     errors: [ERR-001]
 
 security:

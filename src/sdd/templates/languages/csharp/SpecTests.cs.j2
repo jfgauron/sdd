@@ -1,15 +1,18 @@
 // Spec tests: generated from spec/ by sdd, plus the requirement tests below.
-// `dotnet test` runs them. Rules for writing them: `sdd guide`.
+// `dotnet test` runs them: sdd sees what the code does outside the program, and compares that with
+// the `side_effects` of the requirement. Rules for writing them: `sdd guide`.
 
 using NUnit.Framework;
 using Sdd;
 
 namespace {{ pascal }}.Tests;
 
-/// <summary>Test double that reports to the sdd effects recorder.</summary>
-internal sealed class FakeEvents(Effects effects) : IEvents
+/// <summary>A new directory, deleted at the end.</summary>
+internal sealed class TemporaryDirectory : IDisposable
 {
-    public void Publish(string name) => effects.Event(name);
+    public string Name { get; } = Directory.CreateTempSubdirectory("greeting").FullName;
+
+    public void Dispose() => Directory.Delete(Name, recursive: true);
 }
 
 public class SpecTests : SpecFixture<SpecTests>
@@ -18,32 +21,32 @@ public class SpecTests : SpecFixture<SpecTests>
         .Specs("spec")
         .Strict()
         // Bindings: how the tests generated from the spec call the code.
-        .Rule("BR-001", row => new
-        {
-            message = Greeter.Greet(new GreetRequest(row.Get<string>("name"))).Message,
-        })
+        .Rule("BR-001", BlankNames)
         // Requirement tests.
         .Test("FR-001", GreetAPersonByName)
         .Test("FR-002", ABlankNameIsRejected);
 
+    private static object BlankNames(Row row)
+    {
+        using var directory = new TemporaryDirectory();
+        return new { message = Greeter.Greet(new GreetRequest(row.Get<string>("name")), directory.Name).Message };
+    }
+
     private static void GreetAPersonByName(SpecContext ctx)
     {
-        var events = new FakeEvents(ctx.Effects);
-        var request = new GreetRequest("Ada");
+        using var directory = new TemporaryDirectory();
+        var greet = ctx.Contract("greet", directory.Name);
 
-        var greeting = ctx.Contract("greet").Call(request, r => Greeter.Greet(r, events));
+        var greeting = greet.Call(new GreetRequest("Ada"), r => Greeter.Greet(r, directory.Name));
 
         Assert.That(greeting.Message, Is.EqualTo("Hello, Ada!"));
-        ctx.Effects.Verify();
     }
 
     private static void ABlankNameIsRejected(SpecContext ctx)
     {
-        var events = new FakeEvents(ctx.Effects);
-        var request = new GreetRequest("   ");
+        using var directory = new TemporaryDirectory();
+        var greet = ctx.Contract("greet", directory.Name);
 
-        ctx.Contract("greet").ExpectError("ERR-001", request, r => Greeter.Greet(r, events));
-
-        ctx.Effects.Verify();
+        greet.ExpectError("ERR-001", new GreetRequest("   "), r => Greeter.Greet(r, directory.Name));
     }
 }

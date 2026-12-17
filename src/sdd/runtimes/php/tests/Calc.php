@@ -4,13 +4,14 @@ declare(strict_types=1);
 
 namespace Sdd\Tests;
 
-use Sdd\Effects;
 use Sdd\Row;
+use Sdd\TestContext;
 
 /** The code under test for tests/fixtures/calc.spec.yaml. */
 final class Calc
 {
-    public static function add(int $a, int $b, ?Effects $events = null, string $role = 'user'): int
+    /** Writes added.log in `$directory`, if there is one. */
+    public static function add(int $a, int $b, ?string $directory = null, string $role = 'user'): int
     {
         if ($role !== 'user') {
             throw new CalcError('FORBIDDEN');
@@ -18,8 +19,19 @@ final class Calc
         if ($a >= 1000 || $b >= 1000) {
             throw new CalcError('TOO_BIG');
         }
-        $events?->event('Added');
+        if ($directory !== null) {
+            file_put_contents("{$directory}/added.log", 'x');
+        }
         return $a + $b;
+    }
+
+    /** Calls `$fn($directory)` as the contract `add`, in a new directory. */
+    public static function inDirectory(TestContext $ctx, callable $fn): mixed
+    {
+        return TemporaryDirectory::use(
+            static fn (string $directory) => $ctx->contract('add')->in($directory)
+                ->call(['a' => 1, 'b' => 2], static fn () => $fn($directory)),
+        );
     }
 
     public static function sign(int $n): string

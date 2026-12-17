@@ -1,6 +1,7 @@
 //! The test runner: generated tests, registered tests, coverage and strict mode.
 
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
@@ -13,19 +14,61 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 
 use crate::contract::ContractGuard;
-use crate::effects::{auto_verify, compare, Effects};
-use crate::ir::{Ir, SideEffects, Spec, StateMachineSpec, IR_VERSION};
+use crate::gate::GATE;
+use crate::interface::Interface;
+use crate::ir::{Ir, Spec, StateMachineSpec, IR_VERSION};
+use crate::pool::Pool;
+use crate::session::{not_seen, number, Service, Talk};
 use crate::{ErrorCode, StateMachine, TestResult};
 
-type Coded = (String, String); // (error code, debug text)
+/// The code of an error (empty for a problem that a guard found) and its debug text.
+pub(crate) type Coded = (String, String);
 type RuleFn = Arc<dyn Fn(&Row) -> Result<Value, Coded> + Send + Sync>;
 type StateFn = Arc<dyn Fn(&str, &StateMachineSpec, &str) -> Result<(), String> + Send + Sync>;
 type PerfFn = Arc<dyn Fn() -> Box<dyn FnMut()> + Send + Sync>;
-type AuthzFn = Arc<dyn Fn(&str, &Effects) -> Result<(), Coded> + Send + Sync>;
+type AuthzFn = Arc<dyn Fn(&str, &TestContext) -> Result<(), Coded> + Send + Sync>;
 type TestFn = Arc<dyn Fn(&TestContext) -> TestResult + Send + Sync>;
 
-/// (feature, kind, name); kind is requirement | rule | state | performance | authorization
+/// (feature, kind, name); kind is requirement | outcome | rule | state | performance |
+/// authorization
 type CoverageKey = (String, &'static str, String);
+
+/// Told of each use of a contract: the outcome, or `""` for a function.
+pub(crate) type Used = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// One use of a contract by a test; `outcome` is empty for a function.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Use {
+    test: String,
+    feature: String,
+    contract: String,
+    outcome: String,
+}
+
+/// What all tests of a run share.
+struct Shared {
+    index: Index,
+    spec_paths: Vec<String>,
+    outcomes: Mutex<BTreeMap<String, Outcome>>,
+    uses: Mutex<BTreeSet<Use>>,
+    proven: Mutex<BTreeSet<Proof>>,
+    unproven: Mutex<BTreeMap<Proof, String>>, // why
+}
+
+/// A test, and a requirement (`feature:FR-001`) that it shows.
+type Proof = (String, String);
+
+thread_local! {
+    static RUNNING: RefCell<Option<TestContext>> = const { RefCell::new(None) };
+}
+
+/// What a test gets, for the bindings that get none. Use it inside a binding, on the thread
+/// that calls the binding.
+pub fn context() -> TestContext {
+    RUNNING
+        .with_borrow(Clone::clone)
+        .expect("context: use it inside a binding, when the runner runs")
+}
 
 /// One decision-table row's inputs.
 pub struct Row {
@@ -53,26 +96,60 @@ impl Row {
     }
 }
 
-/// What a registered test gets: the effects recorder and contract guards.
+/// What a test gets: guards of contracts, and the services of `tests/wiring.yaml`.
+#[derive(Clone)]
 pub struct TestContext {
-    index: Arc<Index>,
-    effects: Effects,
+    shared: Arc<Shared>,
+    test: String,
     feature: Option<usize>,
+    talk: Arc<Talk>,
 }
 
 impl TestContext {
-    /// The test's side-effect recorder (clones share one recording).
-    pub fn effects(&self) -> Effects {
-        self.effects.clone()
-    }
-
     /// A guard enforcing contract `name` (`"place_order"` or `"feature:place_order"`).
     pub fn contract(&self, name: &str) -> ContractGuard {
-        let (spec, id) = self
-            .index
+        let (spec, id, used) = self.find(name);
+        ContractGuard::new(spec, &id, used, self.talk.clone()).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A guard that uses a command, a server, an event or a file as its user does.
+    pub fn interface(&self, name: &str) -> Interface<'static> {
+        let (spec, id, used) = self.find(name);
+        Interface::new(spec, &id, used, self.talk.clone()).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// A service of `tests/wiring.yaml`: its address, what it answers and what it got.
+    pub fn service(&self, name: &str) -> Service {
+        Service {
+            name: name.to_owned(),
+            talk: self.talk.clone(),
+        }
+    }
+
+    /// The spec and the name of a contract, and what records its uses.
+    fn find(&self, name: &str) -> (Arc<Spec>, String, Used) {
+        let index = &self.shared.index;
+        let (spec, id) = index
             .resolve_in(name, "contracts", self.feature)
             .unwrap_or_else(|e| panic!("{e}"));
-        ContractGuard::new(self.index.specs[spec].1.clone(), &id).unwrap_or_else(|e| panic!("{e}"))
+        let spec = index.specs[spec].1.clone();
+        let (shared, test) = (self.shared.clone(), self.test.clone());
+        let (feature, contract) = (spec.feature.clone(), id.clone());
+        let used = Arc::new(move |outcome: &str| {
+            shared.uses.lock().unwrap().insert(Use {
+                test: test.clone(),
+                feature: feature.clone(),
+                contract: contract.clone(),
+                outcome: outcome.to_owned(),
+            });
+        });
+        (spec, id, used)
+    }
+
+    fn uses(&self, feature: &str, contract: &str) -> bool {
+        let uses = self.shared.uses.lock().unwrap();
+        uses.iter()
+            .any(|u| u.test == self.test && u.feature == feature && u.contract == contract)
     }
 }
 
@@ -182,8 +259,7 @@ impl Runner {
         E: ErrorCode + Debug,
         F: Fn(&Row) -> Result<Value, E> + Send + Sync + 'static,
     {
-        let f: RuleFn =
-            Arc::new(move |row| f(row).map_err(|e| (e.error_code().to_owned(), format!("{e:?}"))));
+        let f: RuleFn = Arc::new(move |row| f(row).map_err(coded));
         self.rules.push((id.to_owned(), f));
         self
     }
@@ -210,17 +286,15 @@ impl Runner {
         self
     }
 
-    /// Bind the authorization matrix for a contract: `f(role, effects)` calls it as `role`
-    /// with otherwise valid inputs. Wire `effects` into your test doubles: a refused call
-    /// must leave it empty.
+    /// Bind the authorization matrix for a contract: `f(role, ctx)` uses it as `role`, with
+    /// otherwise valid inputs. Use the contract through `ctx`: a refused call must have no
+    /// side effects.
     pub fn authorization<E, F>(mut self, contract: &str, f: F) -> Self
     where
         E: ErrorCode + Debug,
-        F: Fn(&str, &Effects) -> Result<(), E> + Send + Sync + 'static,
+        F: Fn(&str, &TestContext) -> Result<(), E> + Send + Sync + 'static,
     {
-        let f: AuthzFn = Arc::new(move |role, effects| {
-            f(role, effects).map_err(|e| (e.error_code().to_owned(), format!("{e:?}")))
-        });
+        let f: AuthzFn = Arc::new(move |role, ctx| f(role, ctx).map_err(coded));
         self.authorization.push((contract.to_owned(), f));
         self
     }
@@ -235,8 +309,8 @@ impl Runner {
 
     /// Register a test that verifies several spec items.
     ///
-    /// If it passes without calling `verify()` or `assert_none()` on its effects, the
-    /// recording is checked against each of its requirements that declares side effects.
+    /// When it passes, sdd compares what left the program with the `side_effects` of its
+    /// requirements, and requires that each answer of an interface was checked with `expect`.
     pub fn test_for<F>(mut self, ids: &[&str], name: &str, f: F) -> Self
     where
         F: Fn(&TestContext) -> TestResult + Send + Sync + 'static,
@@ -246,8 +320,11 @@ impl Runner {
         self
     }
 
-    /// Run with the command-line arguments (`cargo test` filters work) and exit.
+    /// Run with the command-line arguments (`cargo test` filters work) and exit. Tests run in
+    /// parallel, as many as `--test-threads` or `RUST_TEST_THREADS` says (default: one for
+    /// each processor). Performance budgets are checked afterwards, one at a time.
     pub fn run(self) -> ExitCode {
+        crate::observe::observe();
         match self.execute(Arguments::from_args()) {
             Ok(report) => report.exit_code(),
             Err(message) => {
@@ -258,7 +335,12 @@ impl Runner {
     }
 
     /// Run and return the report (`Err` for configuration problems such as unknown IDs).
-    pub fn execute(self, args: Arguments) -> Result<Report, String> {
+    pub fn execute(self, mut args: Arguments) -> Result<Report, String> {
+        let threads = match args.test_threads {
+            Some(threads) => threads,
+            None => default_threads()?,
+        };
+        args.test_threads = Some(threads);
         let ir = match self.ir {
             Some(ir) => ir,
             None => load_ir(&self.spec_paths)?,
@@ -270,13 +352,13 @@ impl Runner {
                 ir.sdd_ir
             ));
         }
-        let index = Arc::new(Index {
+        let index = Index {
             specs: ir
                 .specs
                 .into_iter()
                 .map(|e| (e.source, Arc::new(e.spec)))
                 .collect(),
-        });
+        };
         let mut problems = Vec::new();
 
         let mut rules = BTreeMap::new();
@@ -308,24 +390,36 @@ impl Runner {
             }
         }
 
-        let outcomes: Arc<Mutex<BTreeMap<String, Outcome>>> = Arc::default();
+        let shared = Arc::new(Shared {
+            index,
+            spec_paths: self.spec_paths,
+            outcomes: Mutex::default(),
+            uses: Mutex::default(),
+            proven: Mutex::default(),
+            unproven: Mutex::default(),
+        });
+        let index = &shared.index;
+        let pool = Pool::new(threads);
         let mut covers: BTreeMap<String, Vec<CoverageKey>> = BTreeMap::new();
         let mut trials = Vec::new();
-        let mut add =
-            |name: String, keys: Vec<CoverageKey>, body: Option<Body>, skip: Option<String>| {
-                covers.insert(name.clone(), keys);
-                trials.push(match (body, skip) {
-                    (Some(body), _) => trial(name, body, outcomes.clone()),
-                    (None, reason) => {
-                        let reason = reason.unwrap_or_default();
-                        outcomes
-                            .lock()
-                            .unwrap()
-                            .insert(name.clone(), Outcome::Skipped(reason));
-                        Trial::test(name, || Ok(())).with_ignored_flag(true)
-                    }
-                });
+        let mut performance = Vec::new(); // these start last
+        let mut add = |test: Test, body: Result<Body, String>| {
+            covers.insert(test.name.clone(), test.keys.clone());
+            let measures = test.keys.iter().any(|(_, kind, _)| *kind == "performance");
+            let trial = match body {
+                Ok(body) => trial(shared.clone(), test, body, measures, &pool),
+                Err(reason) => {
+                    let mut outcomes = shared.outcomes.lock().unwrap();
+                    outcomes.insert(test.name.clone(), Outcome::Skipped(reason));
+                    Trial::test(test.name, || Ok(())).with_ignored_flag(true)
+                }
             };
+            if measures {
+                performance.push(trial);
+            } else {
+                trials.push(trial);
+            }
+        };
 
         for (spec_i, (_, spec)) in index.specs.iter().enumerate() {
             let feature = spec.feature.clone();
@@ -333,32 +427,34 @@ impl Runner {
                 let binding = rules.get(&(spec_i, rule_id.clone())).cloned();
                 for row in 1..=rule.decision_table.len() {
                     let key = (feature.clone(), "rule", rule_id.clone());
-                    let name = format!("{feature}::{rule_id}[{row}]");
+                    let test = Test::generated(format!("{feature}::{rule_id}[{row}]"), key, spec_i);
                     let skip = missing_binding("rule", rule_id);
                     let (spec, rule_id) = (spec.clone(), rule_id.clone());
                     let body = binding.clone().map(|f| -> Body {
-                        Box::new(move || check_rule_row(&spec, &rule_id, row, &f))
+                        Box::new(move |_| check_rule_row(&spec, &rule_id, row, &f))
                     });
-                    add(name, vec![key], body, Some(skip));
+                    add(test, body.ok_or(skip));
                 }
             }
             for (machine, transitions) in &spec.states {
                 let binding = states.get(&(spec_i, machine.clone())).cloned();
                 for source in transitions.transitions.keys() {
                     let key = (feature.clone(), "state", machine.clone());
-                    let name = format!("{feature}::{machine}[{source}]");
+                    let test =
+                        Test::generated(format!("{feature}::{machine}[{source}]"), key, spec_i);
                     let (machine, transitions, source) =
                         (machine.clone(), transitions.clone(), source.clone());
                     let skip = missing_binding("state_machine", &machine);
                     let body = binding
                         .clone()
-                        .map(|f| -> Body { Box::new(move || f(&machine, &transitions, &source)) });
-                    add(name, vec![key], body, Some(skip));
+                        .map(|f| -> Body { Box::new(move |_| f(&machine, &transitions, &source)) });
+                    add(test, body.ok_or(skip));
                 }
             }
             for (contract, budget) in &spec.performance {
                 let key = (feature.clone(), "performance", contract.clone());
-                let name = format!("{feature}::{contract}[performance]");
+                let test =
+                    Test::generated(format!("{feature}::{contract}[performance]"), key, spec_i);
                 let latency = [budget.p50_ms, budget.p95_ms, budget.p99_ms]
                     .iter()
                     .any(Option::is_some);
@@ -371,76 +467,58 @@ impl Runner {
                 let (budget, contract_name, runs) =
                     (budget.clone(), contract.clone(), self.perf_runs);
                 let body = binding.filter(|_| latency).map(|f| -> Body {
-                    Box::new(move || check_performance(&contract_name, &budget, &f, runs))
+                    Box::new(move |_| check_performance(&contract_name, &budget, &f, runs))
                 });
-                add(name, vec![key], body, Some(skip));
+                add(test, body.ok_or(skip));
             }
             if !spec.security.authz.is_empty() {
-                for contract in spec.contracts.keys() {
+                for (contract, _) in spec.contracts.iter().filter(|(_, c)| c.roles) {
                     let binding = authz.get(&(spec_i, contract.clone())).cloned();
                     for role in spec.security.authz.keys() {
                         let key = (feature.clone(), "authorization", contract.clone());
-                        let name = format!("{feature}::{contract}[as-{role}]");
+                        let test = Test::generated(
+                            format!("{feature}::{contract}[as-{role}]"),
+                            key,
+                            spec_i,
+                        );
                         let (spec, contract, role) = (spec.clone(), contract.clone(), role.clone());
                         let skip = missing_binding("authorization", &contract);
                         let body = binding.clone().map(|f| -> Body {
-                            Box::new(move || check_authorization(&spec, &contract, &role, &f))
+                            Box::new(move |ctx| {
+                                check_authorization(&spec, &contract, &role, &f, ctx)
+                            })
                         });
-                        add(name, vec![key], body, Some(skip));
+                        add(test, body.ok_or(skip));
                     }
                 }
             }
         }
 
         for (ids, name, f) in self.tests {
-            let mut keys = Vec::new();
-            let mut requirements = Vec::new();
-            let mut declared = Vec::new();
-            let mut feature = None;
+            let mut test = Test {
+                name,
+                ..Test::default()
+            };
             for id in &ids {
                 match index.resolve(id) {
                     Ok((spec_i, item)) => {
                         let spec = &index.specs[spec_i].1;
-                        feature = Some(spec_i);
+                        test.feature = Some(spec_i);
                         if let Some(kind) = coverage_kind(spec, &item) {
-                            keys.push((spec.feature.clone(), kind, item.clone()));
+                            test.keys.push((spec.feature.clone(), kind, item.clone()));
                         }
-                        if let Some(requirement) = spec.requirements.get(&item) {
-                            requirements.push(format!("{}:{item}", spec.feature));
-                            declared.push((item.clone(), requirement.side_effects.clone()));
+                        if spec.requirements.contains_key(&item) {
+                            test.functions |= calls_function(spec, &item);
+                            test.requirements.push(format!("{}:{item}", spec.feature));
                         }
                     }
-                    Err(e) => problems.push(format!(".test({id:?}, {name:?}): {e}")),
+                    Err(e) => problems.push(format!(".test({id:?}, {:?}): {e}", test.name)),
                 }
             }
-            let default = if requirements.len() == 1 {
-                requirements.pop()
-            } else {
-                None
-            };
-            let index = index.clone();
-            let body: Body = Box::new(move || {
-                let resolver_index = index.clone();
-                let resolver = Arc::new(
-                    move |r: &str| -> Result<(String, Option<SideEffects>), String> {
-                        let (spec_i, id) = resolver_index.resolve_in(r, "requirements", None)?;
-                        let side_effects = resolver_index.specs[spec_i].1.requirements[&id]
-                            .side_effects
-                            .clone();
-                        Ok((id, side_effects))
-                    },
-                );
-                let ctx = TestContext {
-                    index: index.clone(),
-                    effects: Effects::for_test(resolver, default.clone()),
-                    feature,
-                };
-                f(&ctx).map_err(|e| e.to_string())?;
-                auto_verify(&ctx.effects, &declared).map_err(|e| e.to_string())
-            });
-            add(name, keys, Some(body), None);
+            let body: Body = Box::new(move |ctx| f(ctx).map_err(|e| e.to_string()));
+            add(test, Ok(body));
         }
-        drop(add);
+        trials.append(&mut performance);
 
         if !problems.is_empty() {
             return Err(format!(
@@ -453,49 +531,136 @@ impl Runner {
         let list_only = args.list;
         let conclusion = libtest_mimic::run(&args, trials);
         let mut report = Report {
-            outcomes: outcomes.lock().unwrap().clone(),
+            outcomes: shared.outcomes.lock().unwrap().clone(),
             tests_failed: conclusion.has_failed(),
             ..Report::default()
         };
         if list_only {
             return Ok(report);
         }
-        report.coverage = coverage(&index, &covers, &report.outcomes);
+        report.coverage = coverage(&shared, &covers, &report.outcomes);
         let uncovered = report.coverage.iter().any(|line| line.status != "passed");
         report.strict_failed = self.strict && !partial && !report.tests_failed && uncovered;
-        print_coverage(&index, &report, self.strict && partial);
+        print_coverage(index, &report, self.strict && partial);
         Ok(report)
     }
 }
 
-type Body = Box<dyn FnOnce() -> Result<(), String> + Send>;
+type Body = Box<dyn FnOnce(&TestContext) -> Result<(), String> + Send>;
 
-fn trial(name: String, body: Body, outcomes: Arc<Mutex<BTreeMap<String, Outcome>>>) -> Trial {
-    let key = name.clone();
-    Trial::test(name, move || {
-        let result = match catch_unwind(AssertUnwindSafe(body)) {
-            Ok(result) => result,
-            Err(panic) => Err(panic_message(&panic)),
+/// One test, and what it shows.
+#[derive(Default)]
+struct Test {
+    name: String,
+    keys: Vec<CoverageKey>,
+    feature: Option<usize>,
+    requirements: Vec<String>, // feature:FR-001
+    /// One of its requirements is about code that runs in the test process.
+    functions: bool,
+}
+
+impl Test {
+    fn generated(name: String, key: CoverageKey, feature: usize) -> Self {
+        Test {
+            name,
+            keys: vec![key],
+            feature: Some(feature),
+            ..Test::default()
+        }
+    }
+}
+
+/// Whether `sdd test` looks at the test process for this requirement.
+fn calls_function(spec: &Spec, requirement: &str) -> bool {
+    let contract = spec.requirements[requirement].contract.as_deref();
+    let kind = contract.map_or("function", |name| &spec.contracts[name].kind);
+    !matches!(kind, "cli" | "http" | "graphql" | "grpc")
+}
+
+fn trial(shared: Arc<Shared>, test: Test, body: Body, alone: bool, pool: &Pool) -> Trial {
+    let pool = pool.clone();
+    let name = test.name.clone();
+    let run = move || {
+        let ctx = TestContext {
+            talk: Arc::new(Talk::new(
+                &test.name,
+                shared.spec_paths.clone(),
+                test.requirements,
+                test.functions,
+            )),
+            shared: shared.clone(),
+            test: test.name.clone(),
+            feature: test.feature,
         };
+        let id = ctx.talk.id();
+        let alone = alone.then(|| GATE.alone());
+        if alone.is_none() {
+            GATE.enter(id);
+        }
+        let result = run_test(&ctx, body);
+        GATE.leave(id);
+        drop(alone);
         let outcome = match &result {
             Ok(()) => Outcome::Passed,
             Err(message) => Outcome::Failed(message.clone()),
         };
-        outcomes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, outcome);
-        result.map_err(Failed::from)
-    })
+        shared.outcomes.lock().unwrap().insert(test.name, outcome);
+        result
+    };
+    Trial::test(name, move || pool.run(run).map_err(Failed::from))
 }
 
-fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
+/// Run one test, then ask sdd what it saw.
+fn run_test(ctx: &TestContext, body: Body) -> Result<(), String> {
+    RUNNING.set(Some(ctx.clone()));
+    let result = catch_unwind(AssertUnwindSafe(|| body(ctx)))
+        .unwrap_or_else(|panic| Err(panic_message(&panic)));
+    RUNNING.set(None);
+    let found = ctx.talk.finish();
+    result?; // the test keeps its own failure
+    let found = found.map_err(|e| e.to_string())?;
+    let shown = |requirement| (ctx.test.clone(), requirement);
+    let proven = found.proven.into_iter().map(shown);
+    ctx.shared.proven.lock().unwrap().extend(proven);
+    let unproven = found.unproven.into_iter().map(|(r, why)| (shown(r), why));
+    ctx.shared.unproven.lock().unwrap().extend(unproven);
+    let mut problems: Vec<String> = Vec::new();
+    for problem in found.problems.into_iter().chain(ctx.talk.problems()) {
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("\n"))
+    }
+}
+
+pub(crate) fn coded<E: ErrorCode + Debug>(error: E) -> Coded {
+    (error.error_code().to_owned(), format!("{error:?}"))
+}
+
+pub(crate) fn panic_message(panic: &Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = panic.downcast_ref::<&str>() {
         format!("panicked: {s}")
     } else if let Some(s) = panic.downcast_ref::<String>() {
         format!("panicked: {s}")
     } else {
         "panicked".into()
+    }
+}
+
+/// How many tests run at the same time, as libtest decides it.
+fn default_threads() -> Result<usize, String> {
+    let Some(value) = std::env::var_os("RUST_TEST_THREADS") else {
+        return Ok(std::thread::available_parallelism().map_or(1, usize::from));
+    };
+    match value.to_str().and_then(|v| v.parse().ok()) {
+        Some(threads) if threads > 0 => Ok(threads),
+        _ => Err(format!(
+            "RUST_TEST_THREADS is {value:?}, it must be a positive number"
+        )),
     }
 }
 
@@ -524,6 +689,14 @@ fn coverage_keys(index: &Index) -> Vec<CoverageKey> {
                 .keys()
                 .map(|k| (f.clone(), "requirement", k.clone())),
         );
+        for (name, contract) in &spec.contracts {
+            keys.extend(
+                contract
+                    .outcomes
+                    .iter()
+                    .map(|o| (f.clone(), "outcome", format!("{name}.{o}"))),
+            );
+        }
         keys.extend(spec.rules.keys().map(|k| (f.clone(), "rule", k.clone())));
         keys.extend(spec.states.keys().map(|k| (f.clone(), "state", k.clone())));
         keys.extend(
@@ -534,8 +707,9 @@ fn coverage_keys(index: &Index) -> Vec<CoverageKey> {
         if !spec.security.authz.is_empty() {
             keys.extend(
                 spec.contracts
-                    .keys()
-                    .map(|k| (f.clone(), "authorization", k.clone())),
+                    .iter()
+                    .filter(|(_, c)| c.roles)
+                    .map(|(k, _)| (f.clone(), "authorization", k.clone())),
             );
         }
     }
@@ -552,6 +726,10 @@ fn label(index: &Index, key: &CoverageKey) -> String {
         .1;
     match *kind {
         "requirement" => format!("{name} {}", spec.requirements[name].title),
+        "outcome" => {
+            let (contract, outcome) = name.split_once('.').expect("contract.outcome");
+            format!("outcome {outcome} of `{contract}`")
+        }
         "rule" => format!("{name} {}", spec.rules[name].title),
         "state" => format!("state machine `{name}`"),
         "authorization" => format!("authorization for `{name}`"),
@@ -563,6 +741,7 @@ fn hint(key: &CoverageKey) -> String {
     let (_, kind, name) = key;
     match *kind {
         "requirement" => format!("no test registered with .test({name:?}, ...)"),
+        "outcome" => "no passing test saw it".into(),
         "rule" => missing_binding("rule", name),
         "state" => missing_binding("state_machine", name),
         "authorization" => missing_binding("authorization", name),
@@ -570,19 +749,87 @@ fn hint(key: &CoverageKey) -> String {
     }
 }
 
+/// The contract of a requirement when none of its passing tests used it.
+fn unused_contract<'a>(
+    index: &'a Index,
+    covers: &BTreeMap<String, Vec<CoverageKey>>,
+    outcomes: &BTreeMap<String, Outcome>,
+    uses: &BTreeSet<Use>,
+    key: &CoverageKey,
+) -> Option<&'a str> {
+    let (feature, "requirement", name) = key else {
+        return None;
+    };
+    let (_, spec) = index.specs.iter().find(|(_, s)| &s.feature == feature)?;
+    let contract = spec.requirements[name].contract.as_deref()?;
+    let used = uses.iter().any(|u| {
+        &u.feature == feature
+            && u.contract == contract
+            && covers[&u.test].contains(key)
+            && outcomes.get(&u.test) == Some(&Outcome::Passed)
+    });
+    (!used).then_some(contract)
+}
+
+/// Why nobody knows that the declared side effects are the real ones.
+fn why_unproven(
+    shared: &Shared,
+    covers: &BTreeMap<String, Vec<CoverageKey>>,
+    outcomes: &BTreeMap<String, Outcome>,
+    key: &CoverageKey,
+) -> Option<String> {
+    let (feature, "requirement", name) = key else {
+        return None;
+    };
+    let specs = &shared.index.specs;
+    let (_, spec) = specs.iter().find(|(_, s)| &s.feature == feature)?;
+    spec.requirements[name].side_effects.as_ref()?;
+    let requirement = format!("{feature}:{name}");
+    let (proven, unproven) = (
+        shared.proven.lock().unwrap(),
+        shared.unproven.lock().unwrap(),
+    );
+    let mut why = "no passing test of it used a contract".to_owned();
+    for (test, keys) in covers {
+        if !keys.contains(key) || outcomes.get(test) != Some(&Outcome::Passed) {
+            continue;
+        }
+        let shown = (test.clone(), requirement.clone());
+        if proven.contains(&shown) {
+            return None;
+        }
+        if let Some(told) = unproven.get(&shown) {
+            why = told.clone();
+        }
+    }
+    let why = not_seen().unwrap_or(why);
+    Some(format!("its side effects are not proven: {why}"))
+}
+
 fn coverage(
-    index: &Index,
+    shared: &Shared,
     covers: &BTreeMap<String, Vec<CoverageKey>>,
     outcomes: &BTreeMap<String, Outcome>,
 ) -> Vec<CoverageLine> {
+    let index = &shared.index;
+    let uses = &shared.uses.lock().unwrap();
     coverage_keys(index)
         .into_iter()
         .map(|key| {
-            let results: Vec<&Outcome> = covers
+            let mut results: Vec<&Outcome> = covers
                 .iter()
                 .filter(|(_, keys)| keys.contains(&key))
                 .filter_map(|(test, _)| outcomes.get(test))
                 .collect();
+            if key.1 == "outcome" {
+                results.extend(
+                    uses.iter()
+                        .filter(|u| u.feature == key.0)
+                        .filter(|u| format!("{}.{}", u.contract, u.outcome) == key.2)
+                        .filter_map(|u| outcomes.get(&u.test))
+                        .filter(|o| **o == Outcome::Passed),
+                );
+            }
             let failed = results
                 .iter()
                 .filter(|o| matches!(o, Outcome::Failed(_)))
@@ -593,6 +840,16 @@ fn coverage(
                 .count();
             let (status, detail) = if failed > 0 {
                 ("failed", format!("{failed} failing test(s)"))
+            } else if let (true, Some(contract)) = (
+                passed > 0,
+                unused_contract(index, covers, outcomes, uses, &key),
+            ) {
+                let detail = format!("no passing test of it used `{contract}` through sdd");
+                ("unproven", detail)
+            } else if let (true, Some(detail)) =
+                (passed > 0, why_unproven(shared, covers, outcomes, &key))
+            {
+                ("unproven", detail)
             } else if passed > 0 {
                 ("passed", format!("{} test(s)", results.len()))
             } else if let Some(Outcome::Skipped(reason)) = results.first() {
@@ -701,16 +958,31 @@ impl Index {
     }
 }
 
-fn load_ir(paths: &[String]) -> Result<Ir, String> {
-    let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+pub(crate) fn sdd_bin() -> String {
+    std::env::var("SDD_BIN").unwrap_or_else(|_| "sdd".into())
+}
+
+/// `sdd <command> <paths>`, in the crate root.
+pub(crate) fn sdd_command(command: &str, paths: &[String]) -> Command {
+    let mut sdd = Command::new(sdd_bin());
+    sdd.arg(command).args(paths).current_dir(crate_root());
+    sdd
+}
+
+pub(crate) fn crate_root() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let bin = std::env::var("SDD_BIN").unwrap_or_else(|_| "sdd".into());
-    let output = Command::new(&bin)
-        .arg("export")
-        .args(paths)
-        .current_dir(&dir)
-        .output()
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn load_ir(paths: &[String]) -> Result<Ir, String> {
+    let bin = sdd_bin();
+    // Another runner of this process can be looking at a function now.
+    let id = number();
+    GATE.enter(id);
+    let output = sdd_command("export", paths).output();
+    GATE.leave(id);
+    let output = output
         .map_err(|e| {
             format!("cannot run `{bin} export`: {e}. Install the sdd CLI (pip install ./vendor/sdd) or set SDD_BIN.")
         })?;
@@ -743,6 +1015,7 @@ fn check_rule_row(spec: &Spec, rule_id: &str, row_number: usize, f: &RuleFn) -> 
         values: inputs,
     });
     match (result, expected_error) {
+        (Err((code, debug)), _) if code.is_empty() => Err(format!("{case}: {debug}")),
         (Err((code, _)), Some(expected)) if spec.error_matches(expected, &code) => Ok(()),
         (Err((code, _)), Some(expected)) => Err(format!(
             "{case}: expected {expected} ({}), got error code {code:?}",
@@ -876,15 +1149,22 @@ fn check_performance(
     }
 }
 
-fn check_authorization(spec: &Spec, contract: &str, role: &str, f: &AuthzFn) -> Result<(), String> {
+fn check_authorization(
+    spec: &Spec,
+    contract: &str,
+    role: &str,
+    f: &AuthzFn,
+    ctx: &TestContext,
+) -> Result<(), String> {
     let allowed = spec.security.authz[role].iter().any(|c| c == contract);
     let denied = spec.security.denied_error.as_deref();
     let denial = match denied {
         Some(id) => format!("{id} ({})", spec.errors[id].code),
         None => "an error".into(),
     };
-    let effects = Effects::new();
-    match f(role, &effects) {
+    match f(role, ctx) {
+        // A guard found a problem: that is not a denial.
+        Err((code, debug)) if code.is_empty() => Err(debug),
         Err((code, debug)) => {
             let is_denial = denied.is_none_or(|id| spec.error_matches(id, &code));
             if !is_denial {
@@ -898,15 +1178,14 @@ fn check_authorization(spec: &Spec, contract: &str, role: &str, f: &AuthzFn) -> 
                     "role `{role}` may call `{contract}`, but was denied"
                 ));
             }
-            let problems = compare(&SideEffects::default(), &effects.recorded());
-            if problems.is_empty() {
-                Ok(())
-            } else {
-                Err(format!(
-                    "role `{role}` was refused `{contract}`, but the refused call had side effects:\n  - {}",
-                    problems.join("\n  - ")
-                ))
+            ctx.talk.deny();
+            if not_seen().is_none() && !ctx.uses(&spec.feature, contract) {
+                return Err(format!(
+                    "nobody saw what the refused call of `{contract}` did: the binding must use \
+                     the contract through its ctx"
+                ));
             }
+            Ok(())
         }
         Ok(()) if !allowed => Err(format!(
             "role `{role}` may not call `{contract}`, but the call succeeded (expected {denial})"

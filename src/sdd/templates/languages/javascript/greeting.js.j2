@@ -1,4 +1,6 @@
 // Example feature created by `sdd init` (spec: spec/greeting.spec.yaml). Replace it.
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
 
 /** An error carrying the spec's error code (`code`). */
 export class GreetingError extends Error {
@@ -10,21 +12,15 @@ export class GreetingError extends Error {
 }
 
 /**
- * @typedef {object} GreetRequest
- * @property {string} name
+ * Greet someone, and add the name to greetings.log in `directory`.
  *
- * @typedef {object} Events
- * @property {(name: string) => void} publish
+ * @param {{ '{{' }}name: string{{ '}}' }} request
+ * @param {string} directory
+ * @returns {{ '{{' }}message: string{{ '}}' }}
  */
-
-/**
- * @param {GreetRequest} request
- * @param {Events | null} [events]
- * @returns {{ '{' }}message: string{{ '}' }}}
- */
-export function greet(request, events = null) {
+export function greet(request, directory) {
   const name = request.name.trim();
   if (!name) throw new GreetingError("EMPTY_NAME", "the name is blank");
-  events?.publish("Greeted");
+  appendFileSync(join(directory, "greetings.log"), `${name}\n`);
   return { message: `Hello, ${name}!` };
 }

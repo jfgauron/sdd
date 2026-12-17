@@ -5,7 +5,7 @@ owner: TODO-team
 status: draft
 summary: |
   An example feature created by `sdd init`. It shows the moving parts on a small scale.
-  Replace it with your own features (`sdd new <feature-name> -d spec`).
+  Replace it with your own features (`sdd new <feature-name> --kind <kind> -d spec`).
 
 errors:
   ERR-001:
@@ -16,9 +16,11 @@ errors:
 
 contracts:
   greet:
+    # Other code calls this one. A command, a web request or a file has its own kind: see
+    # `sdd guide`.
     kind: function
     target: {{ target }}
-    description: Returns a greeting for a name.
+    description: Returns a greeting for a name, and keeps the name in a log.
     input:
       type: object
       additionalProperties: false
@@ -49,13 +51,13 @@ requirements:
     title: Greet a person by name
     contract: greet
     rules: [BR-001]
-    description: Greeting a name returns "Hello, <name>!" and emits a Greeted event.
+    description: Greeting a name returns "Hello, <name>!" and writes the name in greetings.log.
     scenarios:
       - given: the name "Ada"
         when: it is greeted
-        then: the message is "Hello, Ada!"
+        then: the message is "Hello, Ada!" and greetings.log has the line "Ada"
     side_effects:
-      events: [Greeted]
+      files: { created: [greetings.log] }
   FR-002:
     title: Reject a blank name
     contract: greet
