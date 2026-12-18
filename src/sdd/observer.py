@@ -197,6 +197,8 @@ class Observer:
         self._bound: dict[str, str] = {}
         self._shared: set[str] = set()
         self.listeners: dict[str, tuple[int, int]] = {}  # address -> (event number, process)
+        self.connections: dict[str, int] = {}
+        """socket:[inode] -> the process that connected it, the last one for each socket."""
         self._reader = threading.Thread(target=self._read, daemon=True)
         self._reader.start()
 
@@ -308,6 +310,8 @@ class Observer:
         self.number += 1
         group = self.threads.get(task, task)
         self.events.append(Event(kind, what, self.number, task, words, group))
+        if kind == "connect" and words and words[0]:
+            self.connections[words[0]] = group
 
     def _interpret(self, task: int, text: str) -> None:
         process = self.processes[self.threads[task]]

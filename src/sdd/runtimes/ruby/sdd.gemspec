@@ -2,7 +2,7 @@
 
 Gem::Specification.new do |s|
   s.name = "sdd"
-  s.version = "0.2.0"
+  s.version = "0.2.2"
   s.summary = "Ruby runtime for sdd specs: generated RSpec examples, guards of contracts, " \
               "coverage."
   s.authors = ["Jean-Frederic Gauron"]

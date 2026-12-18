@@ -1,6 +1,6 @@
 [package]
 name = "sdd"
-version = "0.2.0"
+version = "0.2.2"
 edition = "2021"
 license = "MIT-0"
 description = "Rust runtime for sdd specs: generated tests, contract guards, coverage."

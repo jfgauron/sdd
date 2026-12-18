@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from .contracts import KINDS
 from .model import Spec
+from .reading import DuplicateKey, read_json, read_yaml
 
 SPEC_SUFFIXES = (".spec.yaml", ".spec.yml")
 
@@ -62,7 +63,9 @@ def _read(path: Path) -> Any:
     except OSError as exc:
         raise SpecError(path, f"cannot read file: {exc.strerror}") from exc
     try:
-        return json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
+        return read_json(text) if path.suffix == ".json" else read_yaml(text)
+    except DuplicateKey as exc:
+        raise SpecError(path, str(exc)) from exc
     except (json.JSONDecodeError, yaml.YAMLError) as exc:
         raise SpecError(path, f"cannot parse file: {exc}") from exc
 

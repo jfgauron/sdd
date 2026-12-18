@@ -115,6 +115,22 @@ RUNNER: set[str] = set()
 """Where the program that started `sdd test` listens: `dotnet test` talks to the process of the
 tests. Only a connection that this process made before a function starts is the runner's."""
 
+OUTPUT: set[str] = set()
+"""The files where the output of the tests goes, as in `pytest > results.txt`. Printing is no side
+effect, as with a terminal or a pipe. Code that opens such a file itself is seen."""
+
+
+def output_files() -> set[str]:
+    """The files of this process's standard output and error output."""
+    found = set()
+    for number in (1, 2):
+        try:
+            if stat.S_ISREG(os.fstat(number).st_mode):
+                found.add(os.readlink(f"/proc/self/fd/{number}"))
+        except OSError:
+            continue
+    return found
+
 
 # --- looking at one use ---------------------------------------------------------
 
@@ -202,7 +218,12 @@ class Look:
                 state = os.stat(path)
             except (OSError, TypeError):
                 continue
-            if int(name) > 2 and flags & os.O_ACCMODE and stat.S_ISREG(state.st_mode):
+            if (
+                int(name) > 2
+                and path not in OUTPUT
+                and flags & os.O_ACCMODE
+                and stat.S_ISREG(state.st_mode)
+            ):
                 if self._place(path) is None and not path.startswith(self.private):
                     found[path] = (state.st_size, state.st_mtime_ns)
         return found
@@ -253,6 +274,12 @@ class Look:
         effects = Effects()
         inside = self._outside_programs(events, effects)
         now = snapshot(self.roots)
+        opened = {real(e.what) for e in events if e.kind in PATH_EVENTS}
+        for place in (
+            {self._place(path) for path in OUTPUT - opened} & self.files.keys() & now.keys()
+        ):
+            if place is not None:
+                now[place] = self.files[place] if not late else self.after.get(place, now[place])
         if not late:
             self._changed_files(changes(self.files, now), effects)
         else:  # between two uses, a test can change files too: only those of the program count
@@ -721,19 +748,14 @@ class Session:
         """The services of the process that made a connection, from the address it came from."""
         assert self.observer is not None
         socket_name = _socket_at(address)
-        found: list[int] = []
 
-        def seen() -> bool:
-            found[:] = [
-                e.group
-                for e in self.observer.events[-2000:]  # type: ignore[union-attr]
-                if e.kind == "connect" and e.words and e.words[0] == socket_name
-            ]
-            return bool(found)
+        # Not the last events only: under load, thousands come before this thread gets its turn.
+        def seen() -> int | None:
+            return self.observer.connections.get(socket_name)  # type: ignore[union-attr]
 
         if socket_name is None or not self.observer.wait(seen, MARK_SECONDS):
             raise LookupError(address)
-        for process in self.observer.ancestors(found[-1]):
+        for process in self.observer.ancestors(seen()):  # type: ignore[arg-type]
             with self.lock:
                 if process.number in self.own:
                     return self.own[process.number]
@@ -1048,6 +1070,23 @@ def cannot_observe() -> str | None:
     return f"strace does not work here: {told}"
 
 
+STRACE_TIME = 5
+"""The seconds in which strace must tell that the tests ended."""
+
+
+def _tests_lost(observer: Observer) -> bool:
+    """The first process ended, and strace did not tell it."""
+    with observer.changed:
+        root = observer.root
+        if root is None or not observer.processes[root].running:
+            return False
+    try:
+        state = Path(f"/proc/{root}/stat").read_text().rpartition(")")[2].split()[0]
+    except OSError:
+        return True
+    return state in ("Z", "X")
+
+
 def run(command: list[str], wiring: Wiring) -> int:
     """Run the tests. The result is that of the test command."""
     reason = cannot_observe()
@@ -1056,6 +1095,7 @@ def run(command: list[str], wiring: Wiring) -> int:
         return subprocess.run(command, env={**os.environ, "SDD_UNSEEN": reason}).returncode
     session = Session(wiring)
     RUNNER.update(listens(os.getppid()))
+    OUTPUT.update(output_files())
     handler = signal.signal(signal.SIGINT, signal.SIG_IGN)  # the tests get it as well
 
     def pass_on(number: int, frame: object) -> None:
@@ -1071,7 +1111,15 @@ def run(command: list[str], wiring: Wiring) -> int:
             env={**os.environ, **session.environment()},
             preexec_fn=lambda: signal.signal(signal.SIGINT, handler),
         )
+        since = None  # when the tests ended and strace did not tell it
         while process.poll() is None:
+            if not _tests_lost(observer):
+                since = None
+            elif since is None:
+                since = time.monotonic()
+            elif time.monotonic() - since > STRACE_TIME:
+                process.kill()
+                break
             if observer.wait(lambda: observer.left_behind() is not None, 0.2):
                 # Build tools leave servers behind, to be fast the next time.
                 if not observer.wait_end(1):
@@ -1081,6 +1129,14 @@ def run(command: list[str], wiring: Wiring) -> int:
                 break
         code = process.wait()
         observer.close()
+        if observer.root is not None and observer.processes[observer.root].running:
+            left = [p.number for p in observer.processes.values() if p.running]
+            _signal(left, signal.SIGKILL)
+            print(
+                "\nsdd: strace failed, so the tests did not run to their end: run them again",
+                file=sys.stderr,
+            )
+            return 1
         if observer.broken:
             print(f"sdd: the observer failed: {observer.broken}", file=sys.stderr)
             return code or 1

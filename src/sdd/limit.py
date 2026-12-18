@@ -5,6 +5,10 @@
 strace cannot show a call that is newer than itself: with its seccomp filter it does not even
 stop there. A program that tries one gets ENOSYS, as on an older kernel, and uses the calls
 that it used before. This file stands alone, so that it starts fast.
+
+It also asks Go programs not to send themselves SIGURG, which Go does thousands of times to switch
+between its goroutines. When a thread ends at the moment it gets a signal, strace (6.1, and the
+newest one) can take it for a stopped one, fail, and end the whole observation.
 """
 
 import ctypes
@@ -30,6 +34,12 @@ def limit(highest: int) -> None:
         raise OSError(ctypes.get_errno(), "cannot limit the system calls")
 
 
+def calm_go() -> None:
+    asked = [os.environ.get("GODEBUG"), "asyncpreemptoff=1"]
+    os.environ["GODEBUG"] = ",".join(filter(None, asked))
+
+
 if __name__ == "__main__":
+    calm_go()
     limit(int(sys.argv[1]))
     os.execvp(sys.argv[2], sys.argv[2:])

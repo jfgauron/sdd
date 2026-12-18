@@ -207,6 +207,18 @@ def test_a_call_that_strace_does_not_know_is_refused(tmp_path):
     assert [e.kind for e in run_python(tmp_path, code).events] == ["start"]
 
 
+@pytest.mark.parametrize("asked, seen", [(None, ""), ("gctrace=0", "gctrace=0,")])
+def test_go_programs_do_not_interrupt_themselves(monkeypatch, asked, seen):
+    """strace can fail when a program ends at the moment it gets a signal."""
+    monkeypatch.delenv("GODEBUG", raising=False)
+    if asked:
+        monkeypatch.setenv("GODEBUG", asked)
+
+    _, done = observe([sys.executable, "-c", "import os; print(os.environ['GODEBUG'])"])
+
+    assert done.stdout == f"{seen}asyncpreemptoff=1\n"
+
+
 def test_a_signal_to_a_child_stays_inside(tmp_path):
     code = "p = subprocess.Popen(['sleep', '9']); p.terminate(); p.wait(); os.kill(os.getpid(), 0)"
     assert {e.kind for e in run_python(tmp_path, code).events} == {"start"}

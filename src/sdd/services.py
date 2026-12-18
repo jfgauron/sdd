@@ -20,6 +20,7 @@ import signal
 import socket
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -1101,7 +1102,10 @@ class Front:
         try:
             backend = self.find(f"{LOCAL}:{port}").backends[name]
             target = socket.create_connection((LOCAL, backend.port))
-        except (OSError, LookupError):
+        except (OSError, LookupError) as exc:
+            # The program gets a reset connection; this says why.
+            reason = "no test process made it" if isinstance(exc, LookupError) else exc
+            print(f"sdd: a connection to `{name}` was refused: {reason}", file=sys.stderr)
             client.close()
             return
         for source, sink in ((client, target), (target, client)):

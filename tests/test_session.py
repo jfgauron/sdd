@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -764,6 +766,92 @@ def test_the_connection_to_the_test_runner(tmp_path, project, when):
     done = subprocess.run(words, cwd=tmp_path, env=environment, capture_output=True, text=True)
     assert (done.returncode == 0) == (when == "before"), done.stdout + done.stderr
     assert ("it connected to tcp" in done.stdout) == (when == "during"), done.stdout
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+def test_say_that_strace_failed(tmp_path, project, hangs):
+    """It ends, or it hangs, while the tests run: nothing stays behind, and sdd does not wait."""
+    test = """
+    import os, pathlib, subprocess, time
+    def test_it():
+        sleeper = subprocess.Popen(["sleep", "300"])
+        pathlib.Path("part").write_text(f"{os.getppid()} {os.getpid()} {sleeper.pid}")
+        pathlib.Path("part").rename("numbers")
+        time.sleep(300)
+    """
+    project(test=test, options=["--collect-only"])
+    words = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("SDD_")}
+    if hangs:  # a strace that does not end when it failed
+        shim = tmp_path / "bin" / "strace"
+        shim.parent.mkdir()
+        real = shutil.which("strace")
+        shim.write_text(
+            f'#!/bin/sh\n{real} "$@"\ncode=$?\n[ $code = 137 ] && exec sleep 99\nexit $code\n'
+        )
+        shim.chmod(0o755)
+        environment["PATH"] = f"{shim.parent}:{environment['PATH']}"
+    run = subprocess.Popen(words, cwd=tmp_path, env=environment, stderr=subprocess.PIPE, text=True)
+    numbers = tmp_path / "numbers"
+    wait_until(numbers.exists)
+    strace, tests, sleeper = map(int, numbers.read_text().split())
+
+    os.kill(strace, signal.SIGKILL)
+    if hangs:
+        os.kill(tests, signal.SIGKILL)
+    _, told = run.communicate(timeout=60)
+
+    assert run.returncode == 1
+    assert "strace failed, so the tests did not run to their end" in told
+    wait_until(lambda: ended(tests) and ended(sleeper))
+
+
+def wait_until(ready):
+    deadline = time.monotonic() + 30
+    while not ready():
+        assert time.monotonic() < deadline, "it did not happen"
+        time.sleep(0.05)
+
+
+def ended(number):
+    try:
+        return Path(f"/proc/{number}/stat").read_text().rpartition(")")[2].split()[0] in "ZX"
+    except OSError:
+        return True
+
+
+@pytest.mark.parametrize("place", ["results.txt", "project/results.txt"])
+@pytest.mark.parametrize("session", ["pytest", True])
+@pytest.mark.parametrize("options", [[], ["-n", "2"]])
+def test_the_output_of_the_tests_goes_to_a_file(tmp_path, project, place, session, options):
+    """`pytest > results.txt`, outside and inside the directory that the function can change."""
+    where = tmp_path / "project"
+    where.mkdir()
+    test = """
+    import pathlib, pytest
+    from code_under_test import do_it
+    @pytest.mark.spec("FR-001")
+    @pytest.mark.parametrize("number", range(6))
+    def test_it(sdd_contract, number, capfd):
+        with capfd.disabled():
+            sdd_contract("do_it", directory="project")({})
+    """
+    words = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *options]
+    if session is True:
+        words = [sys.executable, "-m", "sdd", "test", "--", *words]
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("SDD_")}
+    for act, code in (
+        ("print('x' * 9000, flush=True)", 0),
+        (f"open({place!r}, 'a').write('x')", 1),
+    ):
+        project(FUNCTION, "{}", f"def do_it(_=None): {act}", test, options=["--collect-only"])
+        with open(tmp_path / place, "w") as out:
+            done = subprocess.run(
+                words, cwd=tmp_path, env=environment, stdout=out, stderr=out, timeout=120
+            )
+        text = (tmp_path / place).read_text()
+        assert done.returncode == code, text
+        assert ("results.txt" in text) == bool(code), text
 
 
 def test_plain_pytest_in_processes(project):

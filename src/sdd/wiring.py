@@ -14,6 +14,8 @@ from typing import Any, Literal
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from .reading import read_yaml
+
 PLACES = ("tests/wiring.yaml", "wiring.yaml")
 
 
@@ -161,7 +163,7 @@ class Wiring(_Model):
 
 def load_wiring(path: Path) -> Wiring:
     try:
-        data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        data = read_yaml(path.read_text(encoding="utf-8")) or {}
         if isinstance(data, dict) and "directory" in data:
             raise WiringError(f"{path}: directory: unknown")
         wiring = Wiring.model_validate(data)

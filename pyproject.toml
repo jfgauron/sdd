@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "sdd"
-version = "0.2.0"
+version = "0.2.2"
 description = "Spec-driven development for 12 languages: YAML specs are the source of truth for docs and tests."
 readme = "README.md"
 license = "MIT-0"

@@ -10,7 +10,7 @@
 #   SDD_INSTALL_DIR  where to put the command (default ~/.local/bin)
 set -euo pipefail
 
-SDD_VERSION="${SDD_VERSION:-0.2.0}"
+SDD_VERSION="${SDD_VERSION:-0.2.2}"
 SDD_IMAGE="${SDD_IMAGE:-ghcr.io/jfgauron/sdd:$SDD_VERSION}"
 SDD_INSTALL_DIR="${SDD_INSTALL_DIR:-$HOME/.local/bin}"
 
